@@ -247,7 +247,7 @@ const DEFAULTS = {
   visuels: { logo: '', photos: [], demoUrl: PREFILL.demoUrl },
   presentation: '',
   inclus: "Hébergement sécurisé et sauvegardes\nMises à jour de sécurité\nSupport par téléphone et email (réponse sous 48 h ouvrées)\nAccès aux statistiques",
-  paiement: "Acompte à la signature, solde à la mise en ligne.\nAbonnements mensuels payables par prélèvement ou virement en début de mois.",
+  paiement: "Acompte à la signature, solde à la livraison.\nAbonnements mensuels payables par prélèvement ou virement en début de mois.",
   validite: 30,
   vendeur: { civilite: 'M.', nom: '', societe: '', adresse: '', statut: 'Entrepreneur individuel (EI)', telephone: '', email: '', siret: '' },
 };
@@ -839,8 +839,7 @@ function LigneMois({ p, on, fort, prix, onToggle, lecture, suffixe = '' }) {
 function Proposal({ s, c, cTous, numero, onClose, toast, onExclu, onChoix, onDevis, onOption }) {
   // la signature porte sur le devis : il faut une formule ou un pack choisi
   const signerEnLigne = () => {
-    const ch = s.choisi || {};
-    if (c.mode !== 'formule' && !ch.formule && !(ch.packs || []).length) return toast('Choisissez d\'abord une formule ou un pack (« Je choisis… »), puis cliquez sur « Faire signer ».');
+    if (!devisCalc(s, c)) return toast('Choisissez d\'abord une formule ou un pack (« Je choisis… »), puis cliquez sur « Faire signer ».');
     onDevis(true);
   };
   const cl = s.client, v = s.vendeur;
@@ -1090,8 +1089,10 @@ function Proposal({ s, c, cTous, numero, onClose, toast, onExclu, onChoix, onDev
 function devisCalc(s, c) {
   const ch = s.choisi || {};
   const formulePack = c.mode === 'formule' && c.pack; // onglet FORMULES : la formule affichée est le devis
-  const k = !formulePack && ch.formule ? combos(s, c).find(x => x.id === ch.formule) : null;
-  const ids = formulePack ? c.offres.map(o => o.id) : k ? k.blocs.map(o => o.id) : (ch.packs || []);
+  const kombi = formulePack ? [] : combos(s, c);
+  const k = ch.formule ? kombi.find(x => x.id === ch.formule) : null;
+  // aucune formule à comparer (un seul pack) : rien à choisir, la sélection entière est le devis
+  const ids = !kombi.length ? c.offres.map(o => o.id) : k ? k.blocs.map(o => o.id) : (ch.packs || []);
   const blocs = c.offres.filter(o => ids.includes(o.id));
   if (!blocs.length) return null;
   const t = num(s.tva) / 100;
@@ -1926,10 +1927,19 @@ const normEtape = (id) => (id === 'contacte' ? 'a_contacter' : ETAPES.some(e => 
 const etapeDe = (id) => ETAPES.find(e => e.id === normEtape(id)) || ETAPES[0];
 const rangEtape = (id) => ETAPES.findIndex(e => e.id === normEtape(id));
 const lireJSON = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } };
-const ecrireJSON = (k, v) => localStorage.setItem(k, JSON.stringify(v)); // peut lever une erreur (mémoire pleine)
+// Écriture commune : en cas d'échec faute de place, le message s'affiche toujours à l'écran (jamais d'échec silencieux), puis l'erreur est relancée pour que l'appelant n'annonce pas un faux succès.
+const MSG_MEMOIRE_PLEINE = 'Enregistrement impossible : mémoire du navigateur pleine. Faites une sauvegarde puis libérez de la place (Réglages).';
+const estQuota = (e) => !!e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
+function signalerMemoirePleine() {
+  try { let el = document.getElementById('alerte-memoire');
+    if (!el) { el = document.createElement('div'); el.id = 'alerte-memoire'; el.setAttribute('role', 'alert'); el.className = 'fixed inset-x-0 top-0 z-[100] bg-red-700 px-4 py-3 text-center text-sm font-semibold text-white'; document.body.appendChild(el); }
+    el.textContent = MSG_MEMOIRE_PLEINE; clearTimeout(window.__alerteMemoire); window.__alerteMemoire = setTimeout(() => el.remove(), 12000); } catch {}
+}
+const ecrireJSON = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { if (estQuota(e)) signalerMemoirePleine(); throw e; } }; // peut lever une erreur (mémoire pleine)
 const nouvelId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const isoJour = (d = new Date()) => { const x = new Date(d); x.setMinutes(x.getMinutes() - x.getTimezoneOffset()); return x.toISOString().slice(0, 10); };
 const plusJours = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return isoJour(d); };
+const jourLong = (iso) => iso ? new Date(iso + (iso.length === 10 ? 'T12:00' : '')).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
 const jourCourt = (iso) => iso ? new Date(iso + (iso.length === 10 ? 'T12:00' : '')).toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' }) : '';
 const villeDe = (adr) => { const a = adr || ''; const m = a.match(/\d{5}\s+([^,]+)/); return (m ? m[1] : a.split(',').pop() || '').trim(); };
 const TYPES_ECHANGE = { appel: '📞 Appel', visite: '🚪 Visite', message: '💬 Message', note: '📝 Note', auto: '⚙' };
@@ -2037,12 +2047,17 @@ function initCRM() {
 function creerDossier(infos) {
   const idx = lireJSON(IDX);
   const id = nouvelId();
-  const st = { ...DEFAULTS, ...JSON.parse(JSON.stringify(idx.modele || modeleDe(DEFAULTS))), prefillApplied: true,
+  const modele = JSON.parse(JSON.stringify(idx.modele || modeleDe(DEFAULTS)));
+  // un modèle enregistré avant le 20/12/2026 garde l'ancienne phrase, contraire au tableau du devis : corrigée pour les nouveaux dossiers seulement
+  modele.paiement = String(modele.paiement || '').replace(/^Acompte à la signature, solde à la mise en ligne\.$/m, 'Acompte à la signature, solde à la livraison.');
+  const st = { ...DEFAULTS, ...modele, prefillApplied: true,
     client: { ...blankClient, entreprise: infos.entreprise.trim(), secteur: infos.secteur || '', telephone: infos.telephone || '', adresse: infos.ville || '', responsable: infos.responsable || '' },
     reponses: {}, notes: {}, exclus: {}, choisi: {}, envois: {}, signes: {}, optionOuverte: false, mode: 'carte', pack: '',
     visuels: { logo: '', photos: [], demoUrl: '' }, vendeur: idx.vendeur || DEFAULTS.vendeur,
     suivi: { etape: infos.etape || 'a_contacter', prochaine: { date: (infos.etape || 'a_contacter') === 'a_contacter' ? isoJour() : plusJours(2), action: infos.etape === 'rdv' ? 'Préparer le rendez-vous' : 'Premier contact' },
       historique: [{ date: new Date().toISOString(), type: 'auto', texte: `Dossier créé avec les formules de « ${idx.modeleSource || 'votre modèle'} »` }], numero: numeroSuivant(idx) } };
+  // taux par défaut d'un NOUVEAU dossier : seulement si le statut fiscal a été confirmé ; les dossiers et factures existants ne changent jamais
+  if (idx.fiscal && idx.fiscal.confirmeLe && idx.fiscal.statut === 'assujetti') st.tva = num(idx.fiscal.taux);
   idx.compteur = (idx.compteur || 1) + 1;
   ecrireJSON(DK(id), st);
   idx.dossiers.push(entreeDe(id, st));
@@ -2064,8 +2079,70 @@ function dupliquerDossier(id) {
   return nid;
 }
 
-const tailleStockage = () => { let n = 0; try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); n += (k.length + (localStorage.getItem(k) || '').length) * 2; } } catch {} return n; };
+// Occupation de la mémoire du navigateur, EN CARACTÈRES (clé + valeur, toutes les clés de l'origine, pas seulement celles du CRM) : c'est l'unité du quota (environ 5 millions de caractères).
+// Détail : dossiers, finance, index, anciennes données (première version), autres.
+const LIMITE_CARACTERES = 5e6;
+function mesurerStockage() {
+  const d = { dossiers: 0, finance: 0, index: 0, anciennes: 0, autres: 0 };
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i), n = k.length + (localStorage.getItem(k) || '').length;
+    if (k.startsWith('crm-v2-d-')) d.dossiers += n; else if (k === FK) d.finance += n; else if (k === IDX) d.index += n; else if (k === STORE) d.anciennes += n; else d.autres += n; } } catch {}
+  const total = d.dossiers + d.finance + d.index + d.anciennes + d.autres, pct = total / LIMITE_CARACTERES * 100;
+  return { ...d, total, pct, niveau: pct >= 90 ? 'rouge' : pct >= 70 ? 'orange' : 'normal' };
+}
+const fmtCar = (n) => n.toLocaleString('fr-FR').replace(/[\u00a0\u202f]/g, ' ') + ' car.';
+function MemoireNavigateur({ detail }) {
+  const m = mesurerStockage(), cls = m.niveau === 'rouge' ? 'font-semibold text-red-700' : m.niveau === 'orange' ? 'font-semibold text-orange-600' : 'text-gray-400';
+  return <div id="memoire-navigateur" data-niveau={m.niveau} className={'text-center text-[11px] ' + cls}>
+    Mémoire utilisée sur cet appareil : {m.pct.toFixed(1).replace('.', ',')} % ({fmtCar(m.total)} sur environ {fmtCar(LIMITE_CARACTERES)}){m.niveau !== 'normal' ? ' · faites une sauvegarde puis libérez de la place (Réglages)' : ''}
+    {detail && <span id="memoire-detail" className="mt-1 block text-gray-500 font-normal">Dossiers {fmtCar(m.dossiers)} · finance {fmtCar(m.finance)} · index {fmtCar(m.index)} · anciennes données (version 1) {fmtCar(m.anciennes)} · autres {fmtCar(m.autres)}</span>}
+  </div>;
+}
+// L'ancienne clé de la première version : retirée seulement après téléchargement de son contenu et sur confirmation, jamais automatiquement.
+// Après la migration vers l'index (v2), elle n'est encore lue que par PageSignature (devis envoyé par la première version, hors des dossiers) : on ne propose donc le retrait que si aucun de ses devis n'attend une signature.
+function etatAnciennesDonnees() {
+  const brut = (() => { try { return localStorage.getItem(STORE); } catch { return null; } })();
+  if (brut === null) return { present: false };
+  const idx = lireJSON(IDX), ancien = lireJSON(STORE) || {};
+  const migre = !!(idx && idx.v === 2 && (idx.dossiers || []).length);
+  const enAttente = Object.keys(ancien.envois || {}).filter(n => !(ancien.signes || {})[n]);
+  return { present: true, brut, taille: STORE.length + brut.length, migre, enAttente, possible: migre && !enAttente.length };
+}
+function LibererMemoire() {
+  const [, tick] = useState(0), [telecharge, setTelecharge] = useState(false), [msg, setMsg] = useState('');
+  const e = etatAnciennesDonnees();
+  const telechargerAnciennes = () => { telechargerTexte(`crm-anciennes-donnees-${isoJour()}.json`, e.brut, 'application/json'); setTelecharge(true); setMsg('Fichier demandé au navigateur : vérifiez qu\'il est bien dans Téléchargements avant l\'étape 2.'); };
+  const retirer = () => {
+    if (!telecharge) return;
+    if (!confirm('Retirer les anciennes données (première version du CRM) du navigateur ?\n\nLeur copie vient d\'être téléchargée. Cette action est irréversible dans le navigateur.')) return;
+    try { localStorage.removeItem(STORE); majFinanceDirecte(() => {}, { action: 'anciennes données (version 1) retirées du navigateur', ref: fmtCar(e.taille) }); setMsg('Anciennes données retirées. Mémoire libérée : ' + fmtCar(e.taille) + '.'); } catch { setMsg('Retrait impossible sur cet appareil.'); }
+    setTelecharge(false); tick(n => n + 1);
+  };
+  return <div id="liberer-memoire" className="rounded-2xl bg-white p-5 ring-1 ring-black/5">
+    <p className="font-semibold">Libérer la mémoire</p>
+    <div className="mt-2"><MemoireNavigateur detail /></div>
+    {!e.present ? <p className="mt-2 text-sm text-gray-500">Aucune ancienne donnée de la première version à retirer.</p>
+      : !e.possible ? <p data-act="retrait-impossible" className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900">Des anciennes données de la première version ({fmtCar(e.taille)}) sont encore là, mais elles ne peuvent pas être retirées maintenant : {!e.migre ? 'elles n\'ont pas encore été reprises dans un dossier.' : e.enAttente.length + ' devis de la première version attend(ent) encore une signature (' + e.enAttente.join(', ') + ').'}</p>
+      : <div className="mt-2 space-y-2 text-sm"><p className="text-gray-600">Les anciennes données de la première version du CRM occupent {fmtCar(e.taille)}. Elles ne sont pas dans les sauvegardes et ne servent plus : vos dossiers les ont déjà reprises. Rien n'est retiré sans votre accord.</p>
+        <div className="flex flex-wrap gap-2">
+          <button id="btn-telecharger-anciennes" onClick={telechargerAnciennes} className="rounded-lg border border-amber-600 bg-white px-3 py-1.5 font-semibold text-amber-800">1. Télécharger les anciennes données{telecharge ? ' (demandé)' : ''}</button>
+          <button id="btn-retirer-anciennes" disabled={!telecharge} onClick={retirer} className="rounded-lg bg-red-700 px-3 py-1.5 font-semibold text-white disabled:opacity-40">2. Retirer les anciennes données du navigateur</button></div></div>}
+    {msg && <p role="status" className="mt-2 text-xs text-gray-600">{msg}</p>}
+  </div>;
+}
 
+// statut d'un devis : signé > refusé > expiré (lien envoyé, validité dépassée, jamais signé) > envoyé > pas encore envoyé
+function finValiditeDevis(s, numero) {
+  const env = (s.envois || {})[numero]; if (!env) return '';
+  if (env.expire) return env.expire;
+  const v = num(s.validite); return v > 0 && env.date ? isoJour(addDays(new Date(env.date), v)) : '';
+}
+function statutDevis(s, numero, jour = isoJour()) {
+  if ((s.signes || {})[numero]) return 'signe';
+  if ((s.refus || {})[numero]) return 'refuse';
+  const fin = finValiditeDevis(s, numero);
+  if ((s.envois || {})[numero]) return fin && fin < jour ? 'expire' : 'envoye';
+  return 'brouillon';
+}
 // Bandeau de suivi en tête du dossier : étape, prochaine action, historique, statut du devis
 function BandeauDossier({ s, set, toast, numero }) {
   const su = s.suivi || { etape: 'a_contacter', prochaine: { date: '', action: '' }, historique: [] };
@@ -2087,14 +2164,24 @@ function BandeauDossier({ s, set, toast, numero }) {
     maj({ rdv: r, ...(avance ? { etape: 'rdv', proba: undefined } : {}), ...(r.date && !(su.prochaine || {}).date ? { prochaine: { date: r.date, action: 'Rendez-vous' } } : {}) },
       avance ? { type: 'auto', texte: `Rendez-vous fixé le ${jourCourt(r.date)}` } : null); };
   const noter = () => { if (!texte.trim()) return; maj({}, { type, texte: texte.trim() }); setTexte(''); setHisto(true); toast('Échange noté.'); };
-  const sig = (s.signes || {})[numero], env = (s.envois || {})[numero];
+  const sig = (s.signes || {})[numero], env = (s.envois || {})[numero], statut = statutDevis(s, numero), refus = (s.refus || {})[numero], avDe = (s.avenants || {})[numero];
+  const refuser = () => {
+    const motif = prompt('Motif du refus du devis ' + numero + ' ? (prix, pas le moment, concurrent…)'); if (motif === null) return;
+    const perdu = !Object.keys(s.signes || {}).length; // un avenant refusé ne fait pas perdre un client déjà signé
+    set(p => ({ refus: { ...(p.refus || {}), [numero]: { date: new Date().toISOString(), motif, perdu } },
+      suivi: { ...(p.suivi || su), ...(perdu ? { etape: 'perdu', motif, perduLe: new Date().toISOString(), prochaine: { date: '', action: '' } } : {}),
+        historique: [...((p.suivi || su).historique || []), { date: new Date().toISOString(), type: 'auto', texte: `Devis ${numero} refusé${motif ? ' · ' + motif : ''}` }] } }));
+  };
+  const rouvrir = () => set(p => { const { [numero]: r, ...reste } = p.refus || {};
+    return { refus: reste, suivi: { ...(p.suivi || su), ...(r && r.perdu && (p.suivi || su).etape === 'perdu' ? { etape: 'proposition', perduLe: '' } : {}),
+      historique: [...((p.suivi || su).historique || []), { date: new Date().toISOString(), type: 'auto', texte: `Devis ${numero} rouvert` }] } }; });
   const retard = prochaine.date && prochaine.date < isoJour();
   const fini = normEtape(su.etape) === 'signe' || su.etape === 'perdu';
   const avenant = () => {
     if (!confirm(`Le devis ${numero} est signé et reste tel quel.\n\nCréer un nouveau devis (nouveau numéro) pour proposer d'autres prestations à ce client ?`)) return;
     const idx = lireJSON(IDX); const n = numeroSuivant(idx); idx.compteur = (idx.compteur || 1) + 1; ecrireJSON(IDX, idx);
-    set(p => ({ choisi: {}, suivi: { ...(p.suivi || su), numero: n, prochaine: { date: plusJours(3), action: 'Présenter le nouveau devis' },
-      historique: [...((p.suivi || su).historique || []), { date: new Date().toISOString(), type: 'auto', texte: `Nouveau devis ${n} ouvert (le devis ${numero} reste signé)` }] } }));
+    set(p => ({ choisi: {}, avenants: { ...(p.avenants || {}), [n]: { de: numero, le: new Date().toISOString() } }, suivi: { ...(p.suivi || su), numero: n, prochaine: { date: plusJours(3), action: 'Présenter le nouveau devis' },
+      historique: [...((p.suivi || su).historique || []), { date: new Date().toISOString(), type: 'auto', texte: `Nouveau devis ${n} ouvert comme avenant au devis ${numero} (qui reste signé)` }] } }));
     toast(`Nouveau devis ${n} : modifiez la sélection puis faites-le signer.`);
   };
   const modele = () => {
@@ -2148,8 +2235,13 @@ function BandeauDossier({ s, set, toast, numero }) {
       <div className="mt-3 flex flex-wrap items-center gap-2 text-[13px]">
         {sig && <button onClick={avenant} className="rounded-full border border-gray-200 px-3 py-1 text-gray-600 hover:bg-gray-50">+ Nouveau devis (avenant)</button>}
         {sig ? <span className="rounded-full bg-emerald-50 px-3 py-1 font-semibold text-emerald-800">✓ Devis {numero} signé par {sig.nom} le {jourCourt(sig.quand)}</span>
-          : env ? <span className="rounded-full bg-amber-50 px-3 py-1 font-semibold text-amber-800">✍ Lien de signature créé le {jourCourt(env.date)}, en attente</span>
-          : <span className="rounded-full bg-gray-100 px-3 py-1 text-gray-600">Devis N° {numero} · pas encore envoyé</span>}
+          : statut === 'refuse' ? <span data-statut-devis="refuse" className="rounded-full bg-red-50 px-3 py-1 font-semibold text-red-700">✗ Devis {numero} refusé le {jourCourt(refus.date)}{refus.motif ? ' · ' + refus.motif : ''}</span>
+          : statut === 'expire' ? <span data-statut-devis="expire" className="rounded-full bg-orange-50 px-3 py-1 font-semibold text-orange-800">⌛ Devis {numero} expiré le {jourCourt(finValiditeDevis(s, numero))} : relancer ou renvoyer un nouveau lien</span>
+          : env ? <span data-statut-devis="envoye" className="rounded-full bg-amber-50 px-3 py-1 font-semibold text-amber-800">✍ Lien de signature créé le {jourCourt(env.date)}, en attente{finValiditeDevis(s, numero) ? ' (valable jusqu\'au ' + jourCourt(finValiditeDevis(s, numero)) + ')' : ''}</span>
+          : <span data-statut-devis="brouillon" className="rounded-full bg-gray-100 px-3 py-1 text-gray-600">Devis N° {numero} · pas encore envoyé</span>}
+        {avDe && <span className="rounded-full bg-sky-50 px-3 py-1 text-sky-800">Avenant au devis {avDe.de}</span>}
+        {!sig && statut !== 'refuse' && (env || normEtape(su.etape) === 'proposition') && <button data-act="refuser-devis" onClick={refuser} className="rounded-full border border-gray-200 px-3 py-1 text-gray-600 hover:bg-gray-50">Marquer refusé</button>}
+        {statut === 'refuse' && <button data-act="rouvrir-devis" onClick={rouvrir} className="rounded-full border border-gray-200 px-3 py-1 text-gray-600 hover:bg-gray-50">Rouvrir</button>}
         <button onClick={() => setHisto(!histo)} className="ml-auto rounded-lg px-2 py-1 text-sm font-medium text-gray-600 hover:bg-gray-100">Historique ({(su.historique || []).length}) {histo ? '▴' : '▾'}</button>
       </div>
       {histo && (
@@ -2195,18 +2287,23 @@ function Accueil() {
   const ouvrir = (id) => { location.hash = '#/c/' + id; };
   const creer = () => {
     if (!form.entreprise.trim()) return toast('Indiquez au moins le nom du commerce.');
+    const proches = dossiersSemblables(form, idx.dossiers);
+    if (proches.length && !confirm(`Un dossier semblable existe déjà : ${proches.map(d => d.entreprise + (d.archive ? ' (archivé)' : '')).join(', ')}.\n\nCréer quand même un nouveau dossier ?`)) return;
     try { const id = creerDossier(form); ouvrir(id); } catch { toast('Mémoire de l\'appareil pleine : faites une sauvegarde puis archivez des dossiers.'); }
   };
   const archiver = (d) => { ecrire(x => { const e = x.dossiers.find(y => y.id === d.id); e.archive = !e.archive; }); toast(d.archive ? 'Dossier ressorti des archives.' : 'Dossier archivé. Retrouvez-le dans « Archivés ».'); };
   const supprimer = (d) => {
-    if (d.signe) return alert(`« ${d.entreprise} » a un devis signé : il ne peut pas être supprimé. Archivez-le plutôt.`);
+    // règle validée : un client qui a un contrat ou une pièce se conserve (archivage), pour garder l'historique et les liens
+    const liens = liensDossier(d);
+    if (liens.length) return alert(`« ${d.entreprise} » ne peut pas être supprimé : il possède ${liens.join(', ')}.\n\nArchivez-le : l'historique et les liens sont conservés.`);
     if (!confirm(`Supprimer définitivement le dossier « ${d.entreprise} » ?\n\nCette action est irréversible. Pensez à faire une sauvegarde avant.`)) return;
+    if (liensDossier(d).length) return alert('Une pièce vient d\'être ajoutée à ce dossier : il n\'a pas été supprimé.');
     localStorage.removeItem(DK(d.id)); ecrire(x => { x.dossiers = x.dossiers.filter(y => y.id !== d.id); }); toast('Dossier supprimé.');
   };
   const dupliquer = (d) => { const id = dupliquerDossier(d.id); if (id) ouvrir(id); };
   const sauvegarder = () => {
     telechargerSauvegarde();
-    ecrire(y => { y.sauvegarde = new Date().toISOString(); });
+    ecrire(y => { y.sauvegarde = new Date().toISOString(); }); window.dispatchEvent(new Event('crm-sauvegarde'));
     toast('Sauvegarde téléchargée. Gardez-la sur votre ordinateur ou votre Drive.');
   };
   const importer = async (f) => {
@@ -2214,27 +2311,55 @@ function Accueil() {
       const data = JSON.parse(await f.text());
       if (data.format !== 'crm-proposition' || !data.index || !data.dossiers) throw new Error();
       const ent = data.index.dossiers || [];
-      if (!confirm(`Importer ${ent.length} dossier(s) de la sauvegarde du ${jourCourt(data.exporte)} ?\n\nVos dossiers actuels sont gardés. Un dossier déjà présent n'est remplacé que si la sauvegarde est plus récente.`)) return;
+      // même client, même date, même montant, mais deux règlements différents : probablement saisi deux fois
+      const ici = lireFinance().paiements, cle = (p) => [p.dossierId, p.date, p.montant, p.type || 'paiement'].join('|'), vus = new Set(ici.map(cle)), idsIci = new Set(ici.map(p => p.id));
+      const entrants = (data.finance || {}).paiements || [], repartisIci = entrants.filter(dejaCompte(ici));
+      const semblables = entrants.filter(p => !idsIci.has(p.id) && !repartisIci.includes(p) && vus.has(cle(p))).length;
+      const alerte = semblables ? `ATTENTION : ${semblables} règlement(s) de la sauvegarde ressemblent à des règlements déjà saisis ici (même client, date et montant) : ils pourraient être comptés deux fois.\n\n` : '';
+      const note = repartisIci.length ? `${repartisIci.length} ligne(s) de règlement ne seront pas ajoutées : le règlement est déjà compté ici, réparti autrement sur les factures. Vérifiez ensuite les factures concernées.\n\n` : '';
+      if (!confirm(alerte + note + `Importer ${ent.length} dossier(s) de la sauvegarde du ${jourCourt(data.exporte)} ?\n\nVos dossiers actuels sont gardés. Un dossier déjà présent n'est remplacé que si la sauvegarde est plus récente.`)) return;
+      const conflits = data.finance ? conflitsDeNumeros(lireFinance(), data.finance) : [];
+      if (conflits.length) return alert(`Import arrêté, rien n'a été modifié : des numéros de pièces sont incompatibles avec ceux de cet appareil (${conflits.slice(0, 10).join(', ')}${conflits.length > 10 ? '…' : ''}).\n\nAucune facture n'est renumérotée automatiquement. Gardez les deux fichiers et faites vérifier la situation.`);
       let ajout = 0, maj = 0;
+      // tout ou rien : les valeurs d'avant sont gardées pour être remises si une écriture échoue
+      const avantImport = [IDX, FK, ...ent.map(e => DK(e.id))].map(k => [k, localStorage.getItem(k)]);
       try { ecrire(x => {
         const neuf = !x.dossiers.length;
         ent.forEach(e => {
           const st = data.dossiers[e.id]; if (!st) return;
           const i = x.dossiers.findIndex(y => y.id === e.id);
           if (i < 0) { ecrireJSON(DK(e.id), st); x.dossiers.push(e); ajout++; }
-          else if ((e.maj || '') > (x.dossiers[i].maj || '')) { ecrireJSON(DK(e.id), st); x.dossiers[i] = e; maj++; }
+          else if ((e.maj || '') > (x.dossiers[i].maj || '')) {
+            // la version plus récente remplace le dossier, mais une signature, un refus, un avenant ou un envoi connus seulement ici sont gardés
+            const ici = lireJSON(DK(e.id)) || {}, fusion = { ...st };
+            ['envois', 'refus', 'avenants'].forEach(k => { if (ici[k]) fusion[k] = { ...ici[k], ...st[k] }; });
+            if (ici.signes) fusion.signes = { ...st.signes, ...ici.signes };
+            const signatureSeulementIci = Object.keys(ici.signes || {}).some(n => !(st.signes || {})[n]), avant = x.dossiers[i];
+            if (signatureSeulementIci) fusion.suivi = ici.suivi;
+            ecrireJSON(DK(e.id), fusion); x.dossiers[i] = signatureSeulementIci ? { ...e, etape: avant.etape, signe: avant.signe, signesListe: avant.signesListe } : e; maj++; }
         });
         x.compteur = Math.max(x.compteur || 1, data.index.compteur || 1);
         if (data.finance) { // finance : on ajoute ce qui manque (par identifiant), on ne remplace rien d'émis
-          const loc = lireFinance(), ids = (k) => new Set(loc[k].map(y => y.id));
-          ['commandes', 'factures', 'paiements', 'abonnements', 'depenses'].forEach(k => { loc[k] = loc[k] || []; const deja = ids(k); (data.finance[k] || []).forEach(y => { if (!deja.has(y.id)) loc[k].push(y); }); });
+          const loc = lireFinance(), ids = (k) => new Set(loc[k].map(y => y.id)), compte = dejaCompte(loc.paiements);
+          ['commandes', 'factures', 'paiements', 'abonnements', 'depenses'].forEach(k => { loc[k] = loc[k] || []; const deja = ids(k); (data.finance[k] || []).forEach(y => { if (k === 'paiements' && compte(y)) return; if (!deja.has(y.id)) return loc[k].push(y);
+            // une pièce émise dans la sauvegarde remplace son propre brouillon ; une pièce émise ici n'est jamais touchée
+            if (k === 'factures' && y.statut !== 'brouillon') loc[k] = loc[k].map(z => z.id === y.id && z.statut === 'brouillon' ? y : z); }); });
           Object.entries(data.finance.compteurs || {}).forEach(([c, n]) => { loc.compteurs[c] = Math.max(loc.compteurs[c] || 0, n); });
-          loc.journal = [...(loc.journal || []), { date: new Date().toISOString(), action: 'import de sauvegarde', ref: jourCourt(data.exporte) }];
+          const trace = (j) => [j.date, j.action, j.ref].join('|'), dejaTraces = new Set((loc.journal || []).map(trace));
+          loc.journal = [...(loc.journal || []), ...(data.finance.journal || []).filter(j => !dejaTraces.has(trace(j)))].sort((a, b) => String(a.date).localeCompare(String(b.date)));
+          ['autoDevis', 'evenementsImportes'].forEach(k => { loc[k] = { ...(data.finance[k] || {}), ...(loc[k] || {}) }; });
+          loc.journal.push({ date: new Date().toISOString(), action: 'import de sauvegarde', ref: jourCourt(data.exporte) });
           ecrireJSON(FK, loc);
         }
         if ((neuf || !x.modele) && data.index.modele) { x.modele = data.index.modele; x.modeleSource = data.index.modeleSource; }
         if ((neuf || !vendeurInfo(x.vendeur || {}).tel) && data.index.vendeur) x.vendeur = data.index.vendeur;
-      }); } catch { return toast('Mémoire de l\'appareil pleine : import interrompu. Archivez ou supprimez des dossiers puis réessayez.'); }
+        if (!(x.fiscal && x.fiscal.confirmeLe) && data.index.fiscal) x.fiscal = data.index.fiscal;
+        if (neuf) ['orphelins', 'aVerifier'].forEach(k => { if (data.index[k]) x[k] = data.index[k]; }); // signatures encore à traiter
+      }); } catch {
+        // d'abord libérer la place prise par l'import, puis remettre les valeurs d'avant
+        avantImport.forEach(([k]) => { try { localStorage.removeItem(k); } catch {} });
+        avantImport.forEach(([k, v]) => { try { if (v !== null) localStorage.setItem(k, v); } catch {} });
+        recharger(); return toast('Mémoire de l\'appareil pleine : import annulé. Archivez ou supprimez des dossiers puis réessayez.'); }
       toast(`${ajout} dossier(s) ajouté(s), ${maj} mis à jour.`);
     } catch { toast('Ce fichier n\'est pas une sauvegarde du CRM.'); }
   };
@@ -2253,8 +2378,6 @@ function Accueil() {
     ecrire(x => { x.orphelins = (x.orphelins || []).filter((_, j) => j !== i); });
     toast('Signature rattachée.');
   };
-  const vieille = ds.length > 0 && (!idx.sauvegarde || (Date.now() - new Date(idx.sauvegarde)) > 7 * 864e5);
-  const memoire = tailleStockage(), memPct = Math.min(100, Math.round(memoire / 5e6 * 100));
   const vi = vendeurInfo(idx.vendeur || {});
   const Kpi = ({ id, titre, val, sous, cls }) => (
     <button onClick={() => setFiltre(filtre === id ? 'tous' : id)} className={'rounded-2xl p-4 text-left transition ' + cls + (filtre === id ? ' ring-2 ring-ink' : '')}>
@@ -2272,15 +2395,14 @@ function Accueil() {
             <p className="text-xs text-gray-500">{vi.nom || 'CRM de prospection'}</p>
           </div>
           <button onClick={sauvegarder} className="rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium">⤓ Sauvegarder</button>
+          <BoutonVueEnsemble />
           <button onClick={() => fichier.current.click()} className="rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium">Importer</button>
           <input ref={fichier} type="file" accept="application/json,.json" className="hidden" onChange={e => { e.target.files[0] && importer(e.target.files[0]); e.target.value = ''; }} />
           <button onClick={() => setCreation(true)} className="hidden rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white sm:block">+ Nouveau client</button>
         </div>
       </div>
       <main className="mx-auto max-w-5xl space-y-5 px-4 pt-5 sm:px-6">
-        {vieille && <div className="flex flex-wrap items-center gap-3 rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200">
-          <span>💾 {idx.sauvegarde ? `Dernière sauvegarde le ${jourCourt(idx.sauvegarde)}.` : 'Aucune sauvegarde pour l\'instant.'} Vos clients ne sont enregistrés que sur cet appareil.</span>
-          <button onClick={sauvegarder} className="ml-auto rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-white">Sauvegarder maintenant</button></div>}
+        <RappelSauvegarde />
         {(idx.aVerifier || []).map((o, i) => (
           <div key={'v' + i} className="rounded-2xl bg-red-50 px-4 py-3 text-sm text-red-900 ring-1 ring-red-200">
             <p>⚠ Signature à vérifier : devis {o.numero}{o.client ? ` (${o.client})` : ''} reçu avec « {o.sig.nom} ». Raison : {o.motif || 'le contenu signé n\'est pas celui du devis envoyé'}. Elle n'a pas été enregistrée comme signature et aucune commande n'a été créée.</p>
@@ -2327,9 +2449,10 @@ function Accueil() {
                     {p.date && !['signe', 'perdu'].includes(d.etape) && <span className={retard ? 'font-semibold text-red-600' : jour ? 'font-semibold text-amber-700' : 'text-gray-500'}>{retard ? '⚠ ' : '⏰ '}{jour ? "Aujourd'hui" : jourCourt(p.date)}{p.action ? ' · ' + p.action : ''}</span>}
                   </div>
                 </button>
-                <div className="mt-2 flex items-center gap-1 border-t border-gray-100 px-2 py-1.5 text-[13px]">
+                <div className="mt-2 flex flex-wrap items-center gap-1 border-t border-gray-100 px-2 py-1.5 text-[13px]">
                   {d.telephone && <a href={'tel:' + d.telephone.replace(/\s/g, '')} className="rounded-lg px-2.5 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-50">📞 Appeler</a>}
                   <button onClick={() => ouvrir(d.id)} className="rounded-lg px-2.5 py-1.5 font-semibold text-ink hover:bg-gray-100">Ouvrir</button>
+                  <a href={'#/c/' + d.id + '/proposition'} className="rounded-lg px-2.5 py-1.5 font-semibold text-ink hover:bg-gray-100">Proposition</a>
                   <span className="ml-auto" />
                   <button onClick={() => dupliquer(d)} className="rounded-lg px-2 py-1.5 text-gray-500 hover:bg-gray-100">Dupliquer</button>
                   <button onClick={() => archiver(d)} className="rounded-lg px-2 py-1.5 text-gray-500 hover:bg-gray-100">{d.archive ? 'Désarchiver' : 'Archiver'}</button>
@@ -2341,7 +2464,8 @@ function Accueil() {
           {!liste.length && <div className="rounded-2xl border border-dashed border-gray-300 p-8 text-center text-gray-500 md:col-span-2">
             {ds.length ? 'Aucun dossier ici.' : 'Aucun client pour l\'instant.'}<br /><button onClick={() => setCreation(true)} className="mt-3 rounded-xl bg-accent px-4 py-2 text-sm font-semibold text-white">+ Nouveau client</button></div>}
         </div>
-        <p className="text-center text-[11px] text-gray-400">Mémoire utilisée sur cet appareil : {(memoire / 1e6).toFixed(1).replace('.', ',')} Mo sur environ 5 Mo ({memPct} %) · modèle de tarifs : {idx.modeleSource || '—'}</p>
+        <MemoireNavigateur />
+        <p className="text-center text-[11px] text-gray-400">Modèle de tarifs : {idx.modeleSource || '—'}</p>
       </main>
       <button onClick={() => setCreation(true)} className="fixed bottom-20 right-5 z-30 rounded-full bg-accent px-5 py-4 text-base font-semibold text-white shadow-xl sm:hidden" style={{ marginBottom: 'env(safe-area-inset-bottom)' }}>+ Nouveau client</button>
       {creation && (
@@ -2444,7 +2568,7 @@ function Shell({ page, children }) {
       </aside>
       {children}
       <nav className="no-print fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-gray-200 bg-white/95 backdrop-blur lg:hidden" style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}>
-        {[...NAV.slice(0, 3), NAV[4], ['#/menu', 'Plus', '⋯', 'menu']].map(([h, l, i]) => <a key={h} href={h} className={'flex flex-col items-center py-2 text-[11px] font-semibold ' + (actif(h) ? 'text-ink' : 'text-gray-400')}><span className="text-lg leading-none">{i}</span>{l}</a>)}
+        {[...NAV.slice(0, 3), NAV[4], ['#/menu', 'Plus', '⋯', 'menu']].map(([h, l, i]) => <a key={h} href={h} className={'flex flex-col items-center py-2 text-[11px] font-semibold ' + (actif(h) ? 'text-ink' : 'text-gray-400')}><span className="text-lg leading-none">{i}</span><span className="whitespace-nowrap">{h === '#/' ? 'Accueil' : l}</span></a>)}
       </nav>
     </div>
   );
@@ -2469,7 +2593,7 @@ function Dashboard() {
   const choisir = (p) => { setPeriode(p); try { localStorage.setItem('crm-periode', p); } catch {} };
   // réponses des portails clients : vérifiées à l'ouverture (au plus toutes les 10 minutes)
   const [maj, setMaj] = useState(0);
-  useEffect(() => { const i = lireJSON(IDX) || {}; if (confPortail().url && Date.now() - new Date(i.portailSync || 0) > 6e5) synchroniserPortail().then(r => { if (r.ok && r.n) setMaj(x => x + 1); }); }, []);
+  useEffect(() => { const i = lireJSON(IDX) || {}; if (confPortail().url && Date.now() - new Date(i.portailSync || 0) > 6e5) synchroniserPortail().catch(() => ({ ok: false })).then(r => { if (r.ok && r.n) setMaj(x => x + 1); }); }, []);
   const ds = idx.dossiers.map(d => ({ ...d, etape: normEtape(d.etape) }));
   const k = indicateurs(ds, periode), auj = isoJour();
   const fin = lireFinance();
@@ -2487,8 +2611,10 @@ function Dashboard() {
       <div className="mx-auto max-w-6xl space-y-6 px-4 pb-28 pt-6 sm:px-6">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div><h1 className="font-display text-2xl font-bold sm:text-3xl">Tableau de bord</h1><p className="text-sm text-gray-500">Calculé à partir de vos dossiers · {fmtDate(new Date())}</p></div>
+          <BoutonVueEnsemble />
           <Periode value={periode} onChange={choisir} />
         </div>
+        <RappelSauvegarde />
         <section>
           <ListeAlertes key={maj} />
         </section>
@@ -2590,8 +2716,8 @@ function Pipeline() {
 /* ============================ Voie A : échange par fichiers avec le dossier d'un projet ============================ */
 // Export : un seul dossier, montants en centimes entiers, jamais de secret. Import : événements du projet, proposés puis appliqués
 // seulement après vérification et confirmation. Rien ne remplace une valeur existante ; aucun événement n'encaisse quoi que ce soit.
-const SCHEMA_LIAISON = 'crm-liaison/2', SCHEMA_EVENEMENTS = 'crm-evenements/1';
-const EXCLUS_LIAISON = ['clé d\'administration', 'jeton du portail', 'accès aux comptes', 'images', 'signatures', 'tracés', 'contenu des devis signés', 'champs internes (accès, mots de passe, identifiants, secrets, jetons, propriétaire de la fiche)'];
+const SCHEMA_LIAISON = 'crm-liaison/3', SCHEMA_EVENEMENTS = 'crm-evenements/1', SCHEMA_VUE_ENSEMBLE = 'crm-vue-ensemble/1';
+const EXCLUS_LIAISON = ['clé d\'administration', 'jeton du portail', 'accès aux comptes', 'images', 'signatures', 'tracés', 'contenu des devis signés', 'liens, identifiants et accès des comptes (seul leur état est indiqué)', 'champs internes (accès, mots de passe, identifiants, secrets, jetons, propriétaire de la fiche)'];
 const CLE_INTERNE = /acces|password|motdepasse|mdp|identifiant|login|secret|token|jeton|cle$|proprietaireFiche/i;
 const TYPES_EVT = { demarrage: 'Démarrage', avancement: 'Avancement', maintenance: 'Maintenance', validation_client: 'Validation par le client', livraison: 'Livraison', mise_en_production: 'Mise en production', cout_engage: 'Coût engagé' };
 const MAX_FICHIER_EVT = 1024 * 1024, MAX_EVT = 500, MAX_TEXTE_EVT = 300, MAX_COUT_CENTIMES = 10000000;
@@ -2623,23 +2749,101 @@ function contenuLiaison(id) {
       livree_le: ou(k.livreeLe), validation_client: ou(k.validationClient),
       ponctuel: { brut_centimes: k.brutP || 0, net_centimes: k.netP || 0 },
       mensuel: { brut_centimes: k.brutM || 0, net_centimes: k.netM || 0, engagement_mois: n(k.mois) },
+      suivi_financier: restesEnCentimes(restesCommande(f, k)),
       acompte_pct: n(k.acomptePct), acompte_attendu_centimes: Math.floor(((k.netP || 0) * (k.acomptePct || 0) + 50) / 100),
       lignes: (k.lignes || []).map(l => ({ id: l.id, bloc: n(l.bloc), nom: l.nom, type: l.type, qte: n(l.qte), prix_unitaire_centimes: l.pu || 0 })),
       taches: (k.taches || []).map(t => ({ texte: t.texte, fait: !!t.fait })), site: n(k.site) })),
-    paiements: dossier('paiements').map(p => ({ id: p.id, commande: n(p.commandeId), facture: ou(p.factureId), date: n(p.date), montant_centimes: p.montant || 0, mode: n(p.mode), type: ou(p.type), note: ou(p.note) })),
+    paiements: dossier('paiements').map(p => ({ id: p.id, commande: n(p.commandeId), facture: ou(p.factureId), date: n(p.date), montant_centimes: p.montant || 0, mode: p.nature ? null : n(p.mode), nature: p.nature || 'non_precisee', reference: ou(p.reference), type: ou(p.type), note: ou(p.note) })),
     abonnements: dossier('abonnements').map(a => ({ id: a.id, commande: n(a.commandeId), devis: n(a.devisNumero), montant_mensuel_centimes: a.montantM || 0, engagement_mois: n(a.engagement),
       condition_de_demarrage: n(a.condition), debut: ou(a.debut), statut: n(a.statut), prochaine_echeance: ou(a.prochaineEcheance),
       services: (a.services || []).map(s => ({ nom: s.nom, montant_brut_centimes: s.montant || 0 })) })),
     factures: dossier('factures').map(x => ({ id: x.id, numero: n(x.numero), date: ou(x.dateEmission, x.date), montant_centimes: ou(x.totalTTC, x.montant) || 0, statut: n(x.statut), type: n(x.type), objet: n(x.objet) })),
     depenses: dossier('depenses').map(x => ({ id: x.id, date: n(x.date), montant_centimes: x.montant || 0, objet: ou(x.objet, x.libelle, x.note), a_confirmer: !!x.aConfirmer, refusee: !!x.refusee })),
+    suivi_financier: restesEnCentimes(restesClient(f, id)),
+    comptes: (col.acces || []).map(a => ({ plateforme: n(a.plateforme), existe: existeCompte(a) || null, etat: n(a.etat), double_authentification: ou(a.deuxFacteurs) })),
     besoins_exprimes: n(c.reponses),
     informations_metier: n(col.rubriques),
+    reponses_speciales: Object.entries(col.speciales || {}).filter(([, v]) => v && ETATS_SPECIAUX[v.etat]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([cle, v]) => ({ champ: cle, reponse: v.etat, date: n(v.date) })),
   });
 }
+// dates de la dernière exportation et du dernier import d'événements, gardées dans l'entrée du dossier (sans toucher à sa date de modification)
+function noterLiaison(id, patch) {
+  const x = lireJSON(IDX); if (!x) return;
+  const i = x.dossiers.findIndex(e => e.id === id); if (i < 0) return;
+  x.dossiers[i] = { ...x.dossiers[i], liaisonCrm: { ...(x.dossiers[i].liaisonCrm || {}), ...patch } };
+  ecrireJSON(IDX, x);
+}
+const restesEnCentimes = (r) => ({ facture_centimes: r.facture, encaisse_centimes: r.encaisse, reste_a_facturer_centimes: r.resteAFacturer, reste_a_encaisser_centimes: r.resteAEncaisser });
 async function fabriquerLiaison(id) {
   const contenu = contenuLiaison(id);
   if (!contenu) throw new Error('dossier introuvable');
   return { schema: SCHEMA_LIAISON, crm_dossier: id, extrait_le: new Date().toISOString(), exclus: EXCLUS_LIAISON, empreinte_contenu: await sha256Hex(jsonCanonique(contenu)), contenu };
+}
+// Vue d'ensemble pour AMD-IA : tous les dossiers, sans aucune coordonnée personnelle (ni téléphone, ni e-mail, ni adresse), mêmes exclusions que la liaison
+const ACTIONS_SANS_CHANGEMENT = ['export pour le projet', 'export de la vue d\'ensemble'];
+function contenuVueEnsemble() {
+  const idx = lireJSON(IDX), f = lireFinance(); if (!idx) return null;
+  const ou = (...a) => { const x = a.find(y => y !== undefined && y !== null && y !== ''); return x === undefined ? null : x; };
+  return nettoyerLiaison({ dossiers: (idx.dossiers || []).map(e => {
+    const c = lireJSON(DK(e.id)) || {}, meta = e.liaisonCrm || {}, cmds = f.commandes.filter(k => k.dossierId === e.id);
+    // une échéance couverte par une facture émise n'apparaît plus : la facture (à encaisser) la remplace, sinon le même argent serait compté deux fois
+    const echeances = cmds.filter(k => k.statut !== 'annulee').flatMap(k => { const bil = bilanCommande(f, k); const facture = bil.facts.filter(x => x.nature !== 'libre').reduce((t, x) => t + etatFacture(x, f).du, 0);
+      let dispo = Math.max(0, facture); // facturé (TTC, avoirs déduits), comparé aux échéances (TTC)
+      return bil.echeances.map(z => { const couvert = Math.min(z.montant, dispo); dispo -= couvert; const aFacturer = Math.min(z.reste, z.montant - couvert);
+        return aFacturer > 0 ? { type: 'echeance_de_commande', reference: ou(k.numero), date: ou(z.date), reste_centimes: aFacturer } : null; }).filter(Boolean); });
+    const dues = f.factures.filter(x => x.dossierId === e.id && x.type === 'facture' && x.statut !== 'brouillon').map(x => ({ x, r: etatFacture(x, f).reste })).filter(({ r }) => r > 0).map(({ x, r }) => ({ type: 'facture_a_encaisser', reference: ou(x.numero), date: ou(x.dateEcheance), reste_centimes: r }));
+    const prochaines = [...echeances, ...dues].sort((a, b) => (a.date || '9999').localeCompare(b.date || '9999') || String(a.reference).localeCompare(String(b.reference)));
+    const dates = [meta.exporteLe, meta.importeLe].filter(Boolean).sort();
+    return {
+      id: e.id, entreprise: ou((c.client || {}).entreprise, e.entreprise), etape: ou(e.etape), archive: !!e.archive,
+      devis_signes: entreeDe(e.id, c, e).signesListe.map(sg => ({ numero: sg.numero, date: ou(sg.quand), creation_centimes: cts(sg.P), mensuel_centimes: cts(sg.M), engagement_mois: sg.mois || 0 })),
+      commandes: cmds.map(k => ({ numero: ou(k.numero), devis: ou(k.devisNumero), statut: ou(k.statut), net_creation_centimes: k.netP || 0, net_mensuel_centimes: k.netM || 0, livraison_prevue: ou(k.livraisonPrevue), ...restesEnCentimes(restesCommande(f, k)) })),
+      suivi_financier: restesEnCentimes(restesClient(f, e.id)),
+      abonnements: (f.abonnements || []).filter(a => a.dossierId === e.id).map(a => ({ statut: ou(a.statut), condition_de_demarrage: !a.condition ? null : a.condition === CONDITION_ABO_DEFAUT ? a.condition : 'personnalisée', debut: ou(a.debut), prochaine_echeance: ou(a.prochaineEcheance), montant_mensuel_centimes: a.montantM || 0 })),
+      prochaines_echeances: prochaines,
+      synchronisation: { dernier_export_le: ou(meta.exporteLe), dernier_import_evenements_le: ou(meta.importeLe), derniere_synchronisation: dates.length ? dates[dates.length - 1] : null },
+    };
+  }) });
+}
+async function fabriquerVueEnsemble() {
+  const contenu = contenuVueEnsemble();
+  if (!contenu) throw new Error('données introuvables');
+  return { schema: SCHEMA_VUE_ENSEMBLE, genere_le: new Date().toISOString(), exclus: [...EXCLUS_LIAISON, 'coordonnées personnelles (téléphone, e-mail, adresse)'], empreinte_contenu: await sha256Hex(jsonCanonique(contenu)), contenu };
+}
+// rappel de sauvegarde : aucune sauvegarde, plus de 7 jours, ou des données modifiées depuis (le journal des exports ne compte pas comme une modification)
+function derniereModification() {
+  const idx = lireJSON(IDX) || { dossiers: [] }, f = lireJSON(FK) || {};
+  return [...(idx.dossiers || []).map(d => d.maj || ''), ...(f.journal || []).filter(j => !ACTIONS_SANS_CHANGEMENT.includes(j.action)).map(j => j.date || '')].reduce((a, b) => b > a ? b : a, '');
+}
+function etatSauvegarde() {
+  const idx = lireJSON(IDX); if (!idx || !(idx.dossiers || []).length) return null;
+  if (!idx.sauvegarde) return { raison: 'aucune', texte: 'Aucune sauvegarde pour l\'instant.' };
+  if (Date.now() - new Date(idx.sauvegarde) > 7 * 864e5) return { raison: 'ancienne', texte: `Dernière sauvegarde le ${jourLong(idx.sauvegarde)} : plus de 7 jours.` };
+  if (derniereModification() > idx.sauvegarde) return { raison: 'modifiee', texte: `Des données ont changé depuis la dernière sauvegarde (${jourLong(idx.sauvegarde)}).` };
+  return null;
+}
+function faireSauvegarde() { telechargerSauvegarde(); const x = lireJSON(IDX); x.sauvegarde = new Date().toISOString(); ecrireJSON(IDX, x); window.dispatchEvent(new Event('crm-sauvegarde')); }
+function RappelSauvegarde() {
+  // l'état est mémorisé : le stockage n'est pas relu à chaque rendu, seulement quand une sauvegarde est faite
+  const [version, tick] = useState(0), e = useMemo(() => etatSauvegarde(), [version]);
+  useEffect(() => { const h = () => tick(n => n + 1); window.addEventListener('crm-sauvegarde', h); return () => window.removeEventListener('crm-sauvegarde', h); }, []);
+  if (!e) return null;
+  return <div id="rappel-sauvegarde" data-raison={e.raison} className="flex flex-wrap items-center gap-3 rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-900 ring-1 ring-amber-200">
+    <span>💾 {e.texte} Vos clients ne sont enregistrés que sur cet appareil.</span>
+    <button id="btn-sauvegarder-maintenant" onClick={() => { try { faireSauvegarde(); tick(n => n + 1); } catch { alert('Sauvegarde impossible sur cet appareil.'); } }} className="ml-auto rounded-lg bg-amber-500 px-3 py-1.5 font-semibold text-white">Sauvegarder maintenant</button></div>;
+}
+function BoutonVueEnsemble() {
+  const [msg, setMsg] = useState('');
+  const exporter = async () => {
+    try {
+      const v = await fabriquerVueEnsemble(), nom = `crm-vue-ensemble-${isoJour()}.json`;
+      telechargerTexte(nom, JSON.stringify(v, null, 1) + '\n', 'application/json');
+      try { majFinanceDirecte(() => {}, { action: 'export de la vue d\'ensemble', ref: nom }); } catch {}
+      setMsg('Vue d\'ensemble exportée : à ranger avec outils/ranger-vue-ensemble.sh.');
+    } catch { setMsg('Export impossible sur cet appareil.'); }
+    setTimeout(() => setMsg(''), 4500);
+  };
+  return <><button id="btn-vue-ensemble" onClick={exporter} className="rounded-xl border border-gray-200 bg-white px-3 py-2 text-sm font-medium">Exporter la vue d'ensemble</button><Toast msg={msg} /></>;
 }
 // sauvegarde complète : une seule fonction pour le bouton « Sauvegarder » de la liste des clients et pour l'import des événements
 function telechargerSauvegarde() {
@@ -2760,8 +2964,9 @@ function Fiche360({ id }) {
   useEffect(() => { try { const r = sauverDossier(id, st); if (r && r !== st && Object.keys(r.signes || {}).length !== Object.keys(st.signes || {}).length) setSt(r); } catch { toast('Mémoire pleine : enregistrement impossible.'); } }, [st]);
   // nouvelles réponses du portail : récupérées à l'ouverture de la fiche
   const recuperer = async (silencieux) => {
-    setSync(true); const r = await synchroniserPortail([id]); setSync(false);
+    setSync(true); let r; try { r = await synchroniserPortail([id]); } catch { r = { ok: false, erreur: 'synchronisation impossible' }; } setSync(false);
     if (!r.ok) { if (!silencieux) toast('Portail : ' + r.erreur); return; }
+    if (r.erreurs) toast('Portail : ' + r.erreurs + ' dossier(s) n\'ont pas pu être mis à jour (réponse illisible).');
     if (r.n) { setSt(load(lireJSON(DK(id)))); toast(r.signes ? `✍ Devis signé par le client : signature enregistrée.` : `${r.n} nouvelle(s) information(s) reçue(s) du client.`); } else if (!silencieux) toast('Aucune nouvelle réponse.');
   };
   useEffect(() => { recuperer(true); }, []);
@@ -2775,12 +2980,21 @@ function Fiche360({ id }) {
   const [fin, majFin] = useFinance();
   const [paie, setPaie] = useState(false);
   const [revueProjet, setRevueProjet] = useState(null), [cochesProjet, setCochesProjet] = useState({});
+  const [, rafraichirLiaison] = useState(0), [aRefaire, setARefaire] = useState(false);
+  const meta = (((lireJSON(IDX) || {}).dossiers || []).find(d => d.id === id) || {}).liaisonCrm || {};
+  // « à refaire » : le contenu qui serait exporté maintenant n'est plus celui du dernier export
+  // calcul différé (au repos, 500 ms) et seulement section ouverte : pas de recalcul de la liaison à chaque frappe
+  useEffect(() => { let vivant = true;
+    if (!ouvert.historique || !meta.exporteLe || !meta.empreinte) { setARefaire(false); return undefined; }
+    const t = setTimeout(() => { fabriquerLiaison(id).then(l => { if (vivant) setARefaire(l.empreinte_contenu !== meta.empreinte); }).catch(() => {}); }, 500);
+    return () => { vivant = false; clearTimeout(t); }; }, [st, fin, ouvert.historique, meta.exporteLe, meta.empreinte]);
   // Voie A : export d'un seul dossier pour le projet
   const exporterPourProjet = async () => {
     try {
       const liaison = await fabriquerLiaison(id);
       telechargerTexte(`liaison-crm-${id}-${isoJour()}.json`, JSON.stringify(liaison, null, 1) + '\n', 'application/json');
-      try { majFin(() => {}, { action: 'export pour le projet', ref: `liaison-crm-${id}-${isoJour()}.json`, dossierId: id }); } catch { toast('Export fait, mais le journal n\'a pas pu être écrit (mémoire pleine).'); return; }
+      try { majFin(() => {}, { action: 'export pour le projet', ref: `liaison-crm-${id}-${isoJour()}.json`, dossierId: id }); } catch { toast('Export fait, mais le journal n\'a pas pu être écrit (mémoire pleine).'); }
+      try { noterLiaison(id, { exporteLe: liaison.extrait_le, empreinte: liaison.empreinte_contenu }); rafraichirLiaison(n => n + 1); } catch { toast('Export fait, mais sa date n\'a pas pu être notée (mémoire pleine).'); return; }
       toast('Fichier exporté pour le projet : à placer dans le dossier du projet.');
     } catch { toast('Export impossible sur cet appareil.'); }
   };
@@ -2821,6 +3035,7 @@ function Fiche360({ id }) {
       const neuf = { ...st, suivi: { ...su, historique: [...(su.historique || []), ...histo] } };
       sauverDossier(id, neuf);
       setSt(neuf); majFin(() => {});
+      try { noterLiaison(id, { importeLe: maintenant }); rafraichirLiaison(n => n + 1); } catch {} // la date d'import a son propre essai : l'import réussi n'est jamais annulé pour elle (le message de mémoire pleine s'affiche)
       setRevueProjet(null); toast('Sauvegarde demandée avant l\'application : vérifiez qu\'elle est bien dans Téléchargements.');
     } catch {
       [[FK, avantFin], [DK(id), avantDos], [IDX, avantIdx]].forEach(([k, v]) => { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} });
@@ -2829,7 +3044,9 @@ function Fiche360({ id }) {
   };
   const cmds = fin.commandes.filter(c => c.dossierId === id), facts = fin.factures.filter(x => x.dossierId === id), abos = (fin.abonnements || []).filter(a => a.dossierId === id);
   const solde = soldesClients(fin)[id] || { facture: 0, encaisse: 0, solde: 0, retard: 0 };
+  const restes = restesClient(fin, id);
   const sansCommande = signesL.filter(x => !cmds.some(c => c.devisNumero === x.numero));
+  const services = servicesDe(st, fin, id);
   const nouvelleCommande = (n) => { const cid = creerCommande(majFin, id, n); if (cid) location.hash = '#/commande/' + cid; else toast('Devis introuvable.'); };
   const ouvrir = (k) => { setOuvert(o => ({ ...o, [k]: true })); setTimeout(() => document.getElementById('rub-' + k)?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50); };
   const action = (() => {
@@ -2838,7 +3055,9 @@ function Fiche360({ id }) {
     if (e.etape === 'signe' && !signesL.length && !cmds.length) return { l: 'Créer la commande à partir du devis en cours', f: () => confirm('Aucun devis signé électroniquement : créer la commande à partir du devis en cours ?') && nouvelleCommande(numero) };
     if (solde.retard > 0) return { l: `Relancer l'impayé (${eurC(solde.retard)})`, h: cl.telephone ? 'tel:' + cl.telephone.replace(/\s/g, '') : '#/factures' };
     const brouillonF = facts.find(x => x.statut === 'brouillon'); if (brouillonF) return { l: 'Finaliser et émettre la facture', h: '#/facture/' + brouillonF.id };
-    const cmdNonFact = cmds.find(c => c.netP > 0 && !facts.some(x => x.commandeId === c.id)); if (cmdNonFact) return { l: `Facturer la commande ${cmdNonFact.numero}`, h: '#/commande/' + cmdNonFact.id };
+    const cmdNonFact = cmds.find(c => c.statut !== 'annulee' && c.netP > 0 && !facts.some(x => x.commandeId === c.id)); if (cmdNonFact) return { l: `Facturer la commande ${cmdNonFact.numero}`, h: '#/commande/' + cmdNonFact.id };
+    const cmdSolde = cmds.find(c => soldeApresLivraison(fin, c) > 0); if (cmdSolde) return { l: `Facturer le solde (${eurC(soldeApresLivraison(fin, cmdSolde))})`, h: '#/commande/' + cmdSolde.id };
+    const aboAttend = abos.find(a => aboADemarrer(fin, a)); if (aboAttend) return { l: `Démarrer l'abonnement (${eurC(aboAttend.montantM)}/mois)`, h: '#/abonnements' };
     if (solde.solde > 0) return { l: `Enregistrer un paiement (reste ${eurC(solde.solde)})`, f: () => { ouvrir('facturation'); setPaie(true); } };
     if (e.etape === 'signe' && ec.manquants.length) return { l: `Collecter les éléments du projet (${ec.pct} %)`, f: () => document.getElementById('preparation')?.scrollIntoView({ behavior: 'smooth' }) };
     if (e.etape === 'signe') return sig ? { l: '+ Nouveau devis (avenant) depuis la proposition', h: prop } : { l: 'Ouvrir la proposition', h: prop };
@@ -2891,6 +3110,7 @@ function Fiche360({ id }) {
           </div>
           {action.h ? <a href={action.h} className="mt-4 block rounded-xl bg-accent py-3 text-center text-[15px] font-semibold text-white">{action.l}</a>
             : <button onClick={action.f} className="mt-4 w-full rounded-xl bg-accent py-3 text-[15px] font-semibold text-white">{action.l}</button>}
+          <a href={prop} className="mt-2 flex items-center justify-between gap-3 rounded-xl bg-white px-4 py-3 text-[15px] font-semibold ring-1 ring-gray-200 hover:bg-gray-50"><span>📄 Proposition commerciale et devis</span><span className="text-sm font-medium text-gray-500">{sig ? 'signé' : env ? 'envoyé' : 'à préparer'} →</span></a>
           <a href={'#/c/' + id + '/renseignements'} className="mt-2 flex items-center justify-between gap-3 rounded-xl bg-white px-4 py-3 text-[15px] font-semibold ring-1 ring-gray-200 hover:bg-gray-50"><span>📋 Fiche de renseignements (rendez-vous)</span><span className="text-sm font-medium text-gray-500">{bilanRdv(st).valides}/{bilanRdv(st).total} validés →</span></a>
         </div>
 
@@ -2934,15 +3154,22 @@ function Fiche360({ id }) {
         </>)}
         {rubrique('facturation', '8', 'Facturation, paiements et abonnements', `Facturé ${eurC(solde.facture)} · encaissé ${eurC(solde.encaisse)}${solde.solde > 0 ? ' · dû ' + eurC(solde.solde) : solde.solde < 0 ? ' · avance ' + eurC(-solde.solde) : ''}${abos.length ? ' · ' + abos.filter(a => a.statut === 'actif').length + ' abonnement(s)' : ''}`, <div className="space-y-2 text-sm">
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">{[['CA signé', caSigne ? eur(caSigne) : '—'], ['Facturé', eurC(solde.facture)], ['Encaissé', eurC(solde.encaisse)], solde.solde < 0 ? ['Avance reçue', eurC(-solde.solde)] : ['Solde dû', eurC(solde.solde) + (solde.retard ? ' ⚠' : '')]].map(([l, v]) => <div key={l} className="rounded-xl bg-gray-50 px-3 py-2"><p className="text-[11px] font-bold uppercase tracking-wider text-gray-500">{l}</p><p className="tabular font-semibold">{v}</p></div>)}</div>
+          <div id="restes-client" className="grid grid-cols-2 gap-2 sm:grid-cols-4">{[['Reste à facturer', eurC(restes.resteAFacturer)], ['Reste à encaisser', eurC(restes.resteAEncaisser)]].map(([l, v]) => <div key={l} className="rounded-xl bg-sky-50 px-3 py-2"><p className="text-[11px] font-bold uppercase tracking-wider text-sky-800">{l}</p><p className="tabular font-semibold">{v}</p></div>)}</div>
+          {cmds.map(c => { const r = restesCommande(fin, c); return <a key={c.id} href={'#/commande/' + c.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 text-[13px] text-gray-700 hover:bg-gray-50"><span>Commande <b>{c.numero}</b></span><span className="tabular">à facturer {eurC(r.resteAFacturer)} · à encaisser {eurC(r.resteAEncaisser)}</span></a>; })}
           {facts.map(x => <a key={x.id} href={'#/facture/' + x.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-3 py-2 hover:bg-gray-50"><span><b>{x.numero || 'Brouillon'}</b> · {x.objet}</span><span className="flex items-center gap-2"><span className="tabular">{x.type === 'avoir' ? '−' : ''}{eurC(x.totalTTC)}</span><Badge k={etatFacture(x, fin).statut} /></span></a>)}
           {solde.solde > 0 && (paie ? <div className="rounded-xl bg-gray-50 p-3"><FormPaiement f={fin} maj={majFin} dossierId={id} onFini={() => { setPaie(false); toast('Paiement enregistré.'); }} /></div>
             : <button onClick={() => setPaie(true)} className="rounded-xl bg-emerald-600 px-4 py-2 font-semibold text-white">+ Enregistrer un paiement</button>)}
           {abos.map(a => <a key={a.id} href="#/abonnements" className="flex items-center justify-between rounded-xl bg-sky-50 px-3 py-2 text-sky-900"><span>↻ Abonnement · {a.services.map(s => s.nom).join(', ')}</span><span className="font-semibold">{eurC(a.montantM)}/mois · {STATUTS_ABO[a.statut][0]}</span></a>)}
           {!facts.length && !abos.length && <p className="text-gray-500">Aucune facture ni abonnement. Ils se créent depuis une commande{mrr ? ` (mensuel prévu au devis : ${eur(mrr)}/mois)` : ''}.</p>}
         </div>)}
+        {rubrique('services', '9', 'Services souscrits', `${services.souscrits.length} souscrit(s) · ${services.autres.length} non souscrit(s)`, <ul id="services-client" className="grid gap-1.5 text-sm sm:grid-cols-2">
+          {services.souscrits.map(s => <li key={s.cle} data-souscrit="oui" className="flex items-center justify-between gap-2 rounded-xl bg-emerald-50 px-3 py-2 text-emerald-900"><span className="font-semibold">✓ {s.nom}</span><span className="shrink-0 text-xs">{s.suspendu ? 'suspendu' : s.origine}</span></li>)}
+          {services.autres.map(s => <li key={s.cle} data-souscrit="non" className="flex items-center justify-between gap-2 rounded-xl bg-gray-100 px-3 py-2 text-gray-500"><span>{s.nom}</span><span className="shrink-0 text-xs">non souscrit{s.mensuel ? ' · mensuel' : ''}</span></li>)}
+        </ul>)}
         {rubrique('historique', '·', 'Historique et modifications', `${histoTout.length} entrée(s) · origine et date de chaque changement`, <>
           <div className="mb-3 space-y-2 rounded-xl bg-gray-50 p-3 text-sm">
             <p className="text-xs text-gray-500">Échange avec le dossier du projet, par fichiers : vous exportez ce client seul, le projet vous renvoie ses événements, vous les vérifiez avant de les appliquer.</p>
+            <p id="etat-liaison" className="text-xs text-gray-700">Dernier « Exporter pour le projet » : <b>{meta.exporteLe ? jourLong(meta.exporteLe) : 'jamais'}</b>{aRefaire && <span id="liaison-a-refaire" className="ml-2 rounded-full bg-amber-100 px-2 py-0.5 font-semibold text-amber-900">à refaire : le dossier ou sa finance ont changé depuis</span>} · Dernier import d'événements : <b>{meta.importeLe ? jourLong(meta.importeLe) : 'jamais'}</b></p>
             <div className="flex flex-wrap gap-2">
               <button id="btn-exporter-projet" onClick={exporterPourProjet} className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 font-medium">Exporter pour le projet</button>
               <button id="btn-importer-evenements" onClick={() => document.getElementById('fichier-evenements').click()} className="rounded-lg border border-gray-200 bg-white px-3 py-1.5 font-medium">Importer les événements du projet</button>
@@ -2986,11 +3213,46 @@ const eurC = (c) => eur((c || 0) / 100);
 // une dépense reçue d'un projet n'entre dans aucun total tant que vous ne l'avez pas confirmée ; une dépense refusée n'y entre jamais
 const depenseComptee = (d) => !d.aConfirmer && !d.refusee;
 const lireFinance = () => ({ v: 1, compteurs: {}, commandes: [], factures: [], paiements: [], journal: [], abonnements: [], depenses: [], ...(lireJSON(FK) || {}) });
+const PREFIXE_NUMERO = { facture: 'FA', avoir: 'AV', commande: 'CMD' };
+// le numéro suit le compteur ET les numéros déjà présents : une fusion ou une restauration ne peut pas faire redonner un numéro
 const prochainNumero = (f, type) => {
-  const an = new Date().getFullYear(), k = type + '-' + an;
-  f.compteurs = { ...(f.compteurs || {}) }; f.compteurs[k] = (f.compteurs[k] || 0) + 1;
-  return `${{ facture: 'FA', avoir: 'AV', commande: 'CMD' }[type]}-${an}-${String(f.compteurs[k]).padStart(type === 'commande' ? 3 : 4, '0')}`;
+  const an = new Date().getFullYear(), k = type + '-' + an, motif = new RegExp('^' + PREFIXE_NUMERO[type] + '-' + an + '-(\\d+)$');
+  const pris = (type === 'commande' ? f.commandes : f.factures) || [];
+  const max = pris.reduce((a, x) => { const m = motif.exec(x.numero || ''); return m ? Math.max(a, Number(m[1])) : a; }, 0);
+  f.compteurs = { ...(f.compteurs || {}) }; f.compteurs[k] = Math.max(f.compteurs[k] || 0, max) + 1;
+  return `${PREFIXE_NUMERO[type]}-${an}-${String(f.compteurs[k]).padStart(type === 'commande' ? 3 : 4, '0')}`;
 };
+// numéros incompatibles entre les données de l'appareil et une sauvegarde : même numéro sur deux pièces, ou deux numéros pour la même pièce
+// Un règlement réparti sur plusieurs factures est devenu plusieurs lignes de même origine (reglementId), dont le total ne change pas.
+// Si cette origine est déjà ici, ajouter une de ses lignes venue d'une sauvegarde compterait l'argent deux fois.
+const dejaCompte = (ici) => {
+  const ids = new Set(ici.map(p => p.id)), origines = new Set(ici.flatMap(p => [p.id, p.reglementId]).filter(Boolean));
+  return (p) => !ids.has(p.id) && !!p.reglementId && origines.has(p.reglementId);
+};
+function conflitsDeNumeros(local, entrant) {
+  const conflits = new Set();
+  [['factures'], ['commandes']].forEach(([k]) => {
+    const parNumero = new Map(), parId = new Map();
+    [...(local[k] || []), ...(entrant[k] || [])].forEach(y => {
+      if (!y.numero) return;
+      if (parNumero.has(y.numero) && parNumero.get(y.numero) !== y.id) conflits.add(y.numero);
+      if (parId.has(y.id) && parId.get(y.id) !== y.numero) conflits.add(parId.get(y.id) + ' / ' + y.numero);
+      parNumero.set(y.numero, y.id); parId.set(y.id, y.numero);
+    });
+  });
+  return [...conflits];
+}
+function dossiersSemblables(form, dossiers) {
+  const nom = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const tel = (t) => String(t || '').replace(/\D/g, '').replace(/^(0033|33)/, '0');
+  return dossiers.filter(d => (nom(form.entreprise) && nom(d.entreprise) === nom(form.entreprise)) || (tel(form.telephone).length >= 9 && tel(d.telephone) === tel(form.telephone)));
+}
+// ce qui rattache un client à des engagements ou à des pièces
+function liensDossier(d) {
+  const f = lireFinance(), a = (k) => (f[k] || []).filter(x => x.dossierId === d.id).length, st = lireJSON(DK(d.id)) || {};
+  return [[d.signe || Object.keys(st.signes || {}).length || (d.signesListe || []).length, 'un contrat (devis signé)'], [a('commandes'), 'des commandes'], [a('abonnements'), 'des abonnements'],
+    [a('factures'), 'des factures ou des avoirs'], [a('paiements'), 'des règlements'], [a('depenses'), 'des dépenses rattachées']].filter(([n]) => n).map(([, l]) => l);
+}
 function useFinance() {
   const [f, setF] = useState(() => { try { assurerDossiersFinanciers(); } catch {} return lireFinance(); });
   useEffect(() => { const h = (e) => { if (e.key === FK) setF(lireFinance()); }; window.addEventListener('storage', h); return () => window.removeEventListener('storage', h); }, []);
@@ -3000,6 +3262,39 @@ function useFinance() {
   return [f, maj];
 }
 const MODES_PAIEMENT = ['Virement', 'Carte bancaire', 'Chèque', 'Espèces', 'Prélèvement'];
+// nature d'un règlement (code gardé dans `nature`) et référence libre ; un règlement ancien sans nature reste valide : « non précisée »
+const NATURES_REGLEMENT = [['virement', 'Virement'], ['cheque', 'Chèque'], ['especes', 'Espèces'], ['carte', 'Carte bancaire'], ['prelevement', 'Prélèvement'], ['autre', 'Autre']];
+const libNature = (p) => { const n = NATURES_REGLEMENT.find(([k]) => k === p.nature); return n ? n[1] : 'Non précisée' + (p.mode ? ' (mode saisi : ' + p.mode + ')' : ''); };
+const libReglement = (p) => libNature(p) + (p.reference ? ' · réf. ' + p.reference : '');
+// champs de saisie nature + référence, communs aux deux formulaires de règlement et à la modification
+function ChampsNatureReference({ nature, setNature, reference, setReference, cls }) {
+  return <>
+    <label className="text-sm"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Nature du règlement</span><select aria-label="Nature du règlement" value={nature} onChange={e => setNature(e.target.value)} className={cls + ' w-full'}>{!NATURES_REGLEMENT.some(([k]) => k === nature) && <option value="">Non précisée</option>}{NATURES_REGLEMENT.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></label>
+    <label className="text-sm"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Référence (n° de chèque, de virement…)</span><input aria-label="Référence du règlement" value={reference} onChange={e => setReference(e.target.value)} maxLength={80} className={cls + ' w-full'} /></label>
+  </>;
+}
+// modification de la nature et de la référence d'un règlement déjà enregistré (le montant, la date et le rattachement ne changent jamais ici)
+function ModifierReglement({ p, maj }) {
+  const [ouvert, setOuvert] = useState(false), [nature, setNature] = useState(p.nature || ''), [reference, setReference] = useState(p.reference || ''), [erreur, setErreur] = useState('');
+  // un règlement scindé garde un identifiant commun : la modification s'applique à toutes ses lignes ; un ancien règlement scindé (sans identifiant) ne change que la ligne choisie
+  const ancienneScission = !p.reglementId && /reliquat du règlement du/.test(p.note || '');
+  const enregistrer = () => { const ref = reference.trim().slice(0, 80);
+    if ((nature || p.nature || '') === (p.nature || '') && ref === (p.reference || '')) { setOuvert(false); setErreur(''); return; } // rien n'a changé : rien n'est écrit
+    const groupe = (q) => q.id === p.id || (p.reglementId && (q.reglementId === p.reglementId || q.id === p.reglementId));
+    try {
+      maj(x => { x.paiements = x.paiements.map(q => groupe(q) ? { ...q, ...(nature ? { nature } : {}), reference: ref } : q); },
+        { action: 'règlement : nature et référence modifiées', ref: `${eurC(p.montant)} du ${p.date} · avant : ${libReglement(p)} · après : ${libReglement({ ...p, nature: nature || p.nature, reference: ref })}`, dossierId: p.dossierId });
+      setOuvert(false); setErreur('');
+    } catch { setErreur(MSG_MEMOIRE_PLEINE); } };
+  if (!ouvert) return <button data-act="modifier-reglement" onClick={() => setOuvert(true)} className="text-xs font-semibold text-gray-500 underline">Modifier</button>;
+  return <span className="flex w-full flex-wrap items-end gap-2 rounded-lg bg-gray-50 p-2">
+    <ChampsNatureReference nature={nature} setNature={setNature} reference={reference} setReference={setReference} cls="rounded-lg border border-gray-200 px-2 py-1.5 text-sm" />
+    <button data-act="enregistrer-reglement" onClick={enregistrer} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white">Enregistrer</button>
+    <button onClick={() => { setOuvert(false); setErreur(''); }} className="rounded-lg px-3 py-1.5 text-sm text-gray-600">Annuler</button>
+    {ancienneScission && <span data-note="ancienne-scission" className="w-full text-xs text-amber-800">Ce règlement a été scindé avant cette version : la modification ne porte que sur cette ligne, pensez à modifier l'autre ligne « reliquat ».</span>}
+    {p.reglementId && <span className="w-full text-xs text-gray-500">Ce règlement a été réparti sur plusieurs factures : la modification s'applique à toutes ses lignes.</span>}
+    {erreur && <span role="alert" className="w-full text-xs font-semibold text-red-700">{erreur}</span>}</span>;
+}
 const STATUTS_FACTURE = {
   brouillon: ['Brouillon', 'bg-gray-100 text-gray-700'], emise: ['Émise', 'bg-sky-100 text-sky-800'], envoyee: ['Envoyée', 'bg-indigo-100 text-indigo-800'],
   partielle: ['Partiellement payée', 'bg-amber-100 text-amber-800'], payee: ['Payée', 'bg-emerald-100 text-emerald-800'], retard: ['En retard', 'bg-red-100 text-red-700'],
@@ -3039,6 +3334,26 @@ const nomDossier = (id) => ((lireJSON(IDX) || { dossiers: [] }).dossiers.find(d 
 // Commande créée à partir d'un devis signé (version signée figée) ou, à défaut, du devis en cours
 const SITE_IDS = ['site', 'miseenligne', 'domaine', 'hebergement', 'maintenance', 'majsite'];
 const SOCIAL_IDS = ['social', 'contenus', 'reels', 'tiktok', 'blog'];
+// Services du catalogue de ce client, souscrits ou non (règle Q5) : souscrit = présent dans une commande ou un abonnement non annulé.
+// Un service mensuel dont tous les abonnements sont résiliés ne l'est plus ; une prestation ponctuelle reste acquise.
+function servicesDe(st, fin, dossierId) {
+  const cmds = fin.commandes.filter(c => c.dossierId === dossierId), abos = (fin.abonnements || []).filter(a => a.dossierId === dossierId);
+  const catalogue = st.prestations || [], pris = new Map();
+  const prendre = (cle, nom, origine, suspendu) => { const deja = pris.get(cle); pris.set(cle, { cle, nom, origine: deja ? deja.origine : origine, suspendu: deja ? deja.suspendu && suspendu : suspendu }); };
+  const cleDe = (nom) => (catalogue.find(p => p.nom === nom) || {}).id || nom;
+  cmds.filter(c => c.statut !== 'annulee').forEach(c => {
+    const siens = abos.filter(a => a.commandeId === c.id), vivants = siens.filter(a => a.statut !== 'resilie');
+    (c.lignes || []).forEach(l => {
+      if (l.type === 'mensuel' && siens.length && !vivants.length) return;
+      prendre(l.id || cleDe(l.nom), l.nom, c.numero, l.type === 'mensuel' && vivants.length > 0 && vivants.every(a => a.statut === 'suspendu'));
+    });
+  });
+  // abonnement sans commande active (saisi à part, ou commande annulée alors que l'abonnement court encore)
+  abos.filter(a => a.statut !== 'resilie' && !cmds.some(c => c.id === a.commandeId && c.statut !== 'annulee'))
+    .forEach(a => (a.services || []).forEach(s => prendre(cleDe(s.nom), s.nom, 'abonnement', a.statut === 'suspendu')));
+  return { souscrits: [...pris.values()], autres: catalogue.filter(p => !pris.has(p.id)).map(p => ({ cle: p.id, nom: p.nom, mensuel: p.type === 'mensuel' })) };
+}
+
 function creerCommande(maj, dossierId, devisNumero) {
   const st = load(lireJSON(DK(dossierId)));
   const sg = (st.signes || {})[devisNumero], sn = sg && sg.payload && lire(sg.payload);
@@ -3054,7 +3369,7 @@ function creerCommande(maj, dossierId, devisNumero) {
       taches: lP.map(x => ({ id: nouvelId(), texte: 'Réaliser : ' + x.nom, responsable: '', echeance: '', fait: false })),
       site: ids.some(i => SITE_IDS.includes(i)) ? { url: '', domaine: '', hebergement: '', maintenance: lM.some(x => x.id === 'maintenance') ? 'Incluse' : '', miseEnLigne: '', renouvellement: '' } : null,
       social: ids.some(i => SOCIAL_IDS.includes(i)) ? { frequence: '', prevues: 0, produites: 0, publiees: 0 } : null,
-      validationClient: '', livreeLe: '', accepteLe: sg ? (sg.quand || '') : '' };
+      validationClient: '', livreeLe: '', accepteLe: sg ? (sg.quand || '') : '', ...((st.avenants || {})[devisNumero] ? { avenantDe: st.avenants[devisNumero].de } : {}) };
     f.commandes = [...f.commandes, c];
     return c.id;
   }, { action: 'commande créée', ref: devisNumero, dossierId });
@@ -3065,9 +3380,10 @@ function creerCommande(maj, dossierId, devisNumero) {
 const majFinanceDirecte = (fn, journal) => { const x = lireFinance(); const r = fn(x); if (journal) x.journal = [...(x.journal || []), { date: new Date().toISOString(), ...journal }]; ecrireJSON(FK, x); return r; };
 const FREQUENCES_ABO = { 1: 'Mensuelle', 3: 'Trimestrielle', 12: 'Annuelle' };
 // abonnement issu d'une commande : « à démarrer » tant que la mise en route n'est pas datée
+const CONDITION_ABO_DEFAUT = 'À la mise en route des prestations';
 const abonnementDe = (cmd, attente) => ({ id: nouvelId(), dossierId: cmd.dossierId, commandeId: cmd.id, devisNumero: cmd.devisNumero,
   services: cmd.lignes.filter(x => x.type === 'mensuel').map(x => ({ nom: x.nom, montant: Math.round(x.pu * x.qte), cout: 0 })),
-  montantM: cmd.netM, frequence: 1, condition: 'À la mise en route des prestations', reconduction: '', debut: attente ? '' : isoJour(), engagement: cmd.mois || 0,
+  montantM: cmd.netM, frequence: 1, condition: CONDITION_ABO_DEFAUT, reconduction: '', debut: attente ? '' : isoJour(), engagement: cmd.mois || 0,
   statut: attente ? 'attente' : 'actif', prochaineEcheance: attente ? '' : isoJour(), creeLe: new Date().toISOString(),
   historique: [{ date: new Date().toISOString(), texte: 'Abonnement créé depuis la commande ' + cmd.numero + (attente ? ' (à démarrer)' : '') }] });
 // chaque devis signé reçoit une seule fois sa commande et, s'il contient du mensuel, son abonnement à démarrer
@@ -3100,20 +3416,41 @@ function bilanCommande(f, c) {
   const libres = f.paiements.filter(p => p.commandeId === c.id && !p.factureId), surFactures = f.paiements.filter(p => facts.some(x => x.id === p.factureId));
   const facture = facts.reduce((a, x) => a + etatFacture(x, f).du, 0), libre = libres.reduce((a, p) => a + signe(p), 0);
   const encaisse = surFactures.reduce((a, p) => a + signe(p), 0) + libre;
-  let dispo = Math.max(0, encaisse);
-  const echeances = echeancesDe(c).map(e => { const couvert = Math.min(e.montant, dispo); dispo -= couvert; const reste = e.montant - couvert;
+  // un règlement rattaché à une échéance la couvre d'abord (jusqu'à son montant) ; le surplus et les règlements sans rattachement couvrent les suivantes dans l'ordre
+  const liste = echeancesDe(c), direct = {};
+  [...libres, ...surFactures].forEach(p => { if (p.echeanceId && liste.some(e => e.id === p.echeanceId)) direct[p.echeanceId] = (direct[p.echeanceId] || 0) + Math.max(0, signe(p)); });
+  const dejaDirect = liste.reduce((a, e) => a + Math.min(e.montant, direct[e.id] || 0), 0);
+  let dispo = Math.max(0, encaisse - dejaDirect);
+  const echeances = liste.map(e => { const propre = Math.min(e.montant, direct[e.id] || 0), pris = Math.min(e.montant - propre, dispo); dispo -= pris; const couvert = propre + pris, reste = e.montant - couvert;
     return { ...e, couvert, reste, statut: reste <= 0 ? 'reglee' : couvert > 0 ? 'partielle' : (e.date && e.date < isoJour() ? 'retard' : 'avenir') }; });
   return { facts, facture, encaisse, libre, total: c.netP, reste: Math.max(0, c.netP - encaisse), trop: Math.max(0, encaisse - c.netP), echeances,
     prevu: echeances.reduce((a, e) => a + e.montant, 0), reglements: [...libres, ...surFactures].sort((a, b) => a.date.localeCompare(b.date)) };
+}
+// « Reste à facturer » = montant net de la création (hors mensualités, suivies par l'abonnement) − factures émises hors factures libres, avoirs déduits (jamais négatif ; zéro si la commande est annulée).
+// « Reste à encaisser » = facturé − encaissé (jamais négatif). Niveau commande : partie création seulement ; niveau client : mensualités comprises. Il peut différer de « Factures impayées » (somme des restes par facture) quand un trop-perçu sur une facture compense une autre facture impayée.
+// Le reste à facturer se calcule HORS TAXE des deux côtés (la TVA étant ajoutée ligne à ligne sur chaque facture, on évite de comparer un TTC à un HT) ; en franchise de TVA HT = TTC.
+const tvaDe = (facts) => { const x = facts.find(y => y.tva !== undefined && y.tva !== null && y.tva !== ''); return x ? num(x.tva) : 0; };
+const htNetFacture = (x, f) => (x.totalHT !== undefined ? x.totalHT : x.totalTTC || 0) - f.factures.filter(a => a.type === 'avoir' && a.factureOrigine === x.id && a.statut !== 'brouillon').reduce((t, a) => t + (a.totalHT !== undefined ? a.totalHT : a.totalTTC || 0), 0);
+function restesCommande(f, c) {
+  const b = bilanCommande(f, c), horsLibres = b.facts.filter(x => x.nature !== 'libre'); // une facture libre est en plus du montant accepté
+  const t = tvaDe(horsLibres), netHT = t ? Math.round((c.netP || 0) / (1 + t / 100)) : (c.netP || 0), factureHT = horsLibres.reduce((a, x) => a + htNetFacture(x, f), 0);
+  return { facture: b.facture, encaisse: b.encaisse, resteAFacturer: c.statut === 'annulee' ? 0 : Math.max(0, netHT - factureHT), resteAEncaisser: Math.max(0, b.facture - b.encaisse) };
+}
+function restesClient(f, id) {
+  const s = soldesClients(f)[id] || { facture: 0, encaisse: 0 };
+  return { facture: s.facture, encaisse: s.encaisse, resteAFacturer: f.commandes.filter(c => c.dossierId === id).reduce((a, c) => a + restesCommande(f, c).resteAFacturer, 0), resteAEncaisser: Math.max(0, s.facture - s.encaisse) };
 }
 // un règlement reçu avant facture est rattaché à la facture dès qu'elle est émise ; s'il la dépasse, le reliquat reste disponible (rien n'est compté deux fois)
 function imputerEncaissements(x, commandeId) {
   const quand = new Date().toISOString();
   x.factures.filter(fa => fa.commandeId === commandeId && fa.type === 'facture' && fa.statut !== 'brouillon' && fa.nature !== 'mensuel').sort((a, b) => (a.dateEmission || '').localeCompare(b.dateEmission || '')).forEach(fa => {
+    // un remboursement fait avant la facture suit les règlements : sinon la facture paraîtrait payée avec de l'argent rendu
+    if (etatFacture(fa, x).reste > 0 && x.paiements.some(p => p.commandeId === commandeId && !p.factureId && p.type === 'paiement'))
+      x.paiements = x.paiements.map(p => p.commandeId === commandeId && !p.factureId && p.type === 'remboursement' ? { ...p, factureId: fa.id, rattacheLe: quand } : p);
     x.paiements.filter(p => p.commandeId === commandeId && !p.factureId && p.type === 'paiement').sort((a, b) => a.date.localeCompare(b.date)).forEach(p => {
       const reste = etatFacture(fa, x).reste; if (reste <= 0) return;
       x.paiements = x.paiements.flatMap(q => q.id !== p.id ? [q] : p.montant <= reste ? [{ ...q, factureId: fa.id, rattacheLe: quand }]
-        : [{ ...q, montant: reste, factureId: fa.id, rattacheLe: quand }, { ...q, id: nouvelId(), montant: q.montant - reste, note: (q.note ? q.note + ' · ' : '') + 'reliquat du règlement du ' + q.date }]);
+        : [{ ...q, reglementId: q.reglementId || q.id, montant: reste, factureId: fa.id, rattacheLe: quand }, { ...q, reglementId: q.reglementId || q.id, id: nouvelId(), montant: q.montant - reste, note: (q.note ? q.note + ' · ' : '') + 'reliquat du règlement du ' + q.date }]);
     });
   });
 }
@@ -3125,12 +3462,13 @@ function ChampEuros({ value, onCommit, className, label }) {
 }
 function EncaissementsCommande({ f, maj, c, toast }) {
   const b = bilanCommande(f, c), prochaine = b.echeances.find(e => e.reste > 0);
-  const [form, setForm] = useState(''), [montant, setMontant] = useState(''), [date, setDate] = useState(isoJour()), [mode, setMode] = useState('Virement'), [note, setNote] = useState(''), [err, setErr] = useState('');
+  const [form, setForm] = useState(''), [montant, setMontant] = useState(''), [date, setDate] = useState(isoJour()), [nature, setNature] = useState('virement'), [reference, setReference] = useState(''), [note, setNote] = useState(''), [err, setErr] = useState(''), [echeanceId, setEcheanceId] = useState('');
   if (!(c.netP > 0)) return null;
-  const ouvrir = (t) => { setMontant(((t === 'remboursement' ? b.trop : prochaine ? prochaine.reste : b.reste) / 100).toFixed(2)); setDate(isoJour()); setNote(''); setErr(''); setForm(t); };
+  const r = restesCommande(f, c);
+  const ouvrir = (t) => { setMontant(((t === 'remboursement' ? b.trop : prochaine ? prochaine.reste : b.reste) / 100).toFixed(2)); setDate(isoJour()); setNote(''); setReference(''); setNature('virement'); setErr(''); setEcheanceId(t === 'paiement' && prochaine ? prochaine.id : ''); setForm(t); };
   const valider = () => {
     const m = cts(montant); if (m <= 0) return setErr('Le montant doit être positif.'); if (!date) return setErr('Indiquez la date du règlement.');
-    maj(x => { x.paiements = [...x.paiements, { id: nouvelId(), type: form, dossierId: c.dossierId, commandeId: c.id, factureId: '', date, montant: m, mode, note, creeLe: new Date().toISOString() }]; if (form === 'paiement') imputerEncaissements(x, c.id); },
+    maj(x => { x.paiements = [...x.paiements, { id: nouvelId(), type: form, dossierId: c.dossierId, commandeId: c.id, factureId: '', date, montant: m, mode: libNature({ nature }), nature, reference: reference.trim().slice(0, 80), note, ...(form === 'paiement' && echeanceId ? { echeanceId } : {}), creeLe: new Date().toISOString() }]; if (form === 'paiement') imputerEncaissements(x, c.id); },
       { action: form === 'remboursement' ? 'remboursement sur commande' : 'règlement reçu sur commande', ref: c.numero + ' · ' + eurC(m), dossierId: c.dossierId });
     toast(form === 'remboursement' ? 'Remboursement enregistré.' : 'Règlement enregistré.'); setForm('');
   };
@@ -3141,14 +3479,15 @@ function EncaissementsCommande({ f, maj, c, toast }) {
       <div className="flex flex-wrap items-center justify-between gap-2"><p className="font-semibold">Encaissements et échéancier</p>
         <div className="flex flex-wrap gap-2"><button onClick={() => ouvrir('paiement')} className="rounded-xl bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white">+ Enregistrer un règlement reçu</button>
           {b.trop > 0 && <button onClick={() => ouvrir('remboursement')} className="rounded-xl border border-gray-200 px-3 py-1.5 text-sm font-semibold">Rembourser le trop-perçu</button>}</div></div>
-      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">{[['Accepté (création)', eurC(b.total)], ['Facturé', eurC(b.facture)], ['Encaissé', eurC(b.encaisse)], b.trop > 0 ? ['Trop-perçu', eurC(b.trop)] : ['Reste à encaisser', eurC(b.reste)]].map(([l, v]) =>
+      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{[['Accepté (création)', eurC(b.total)], ['Facturé (avoirs déduits)', eurC(b.facture)], ['Encaissé', eurC(b.encaisse)], b.trop > 0 ? ['Trop-perçu', eurC(b.trop)] : ['Reste sur le montant accepté', eurC(b.reste)], ['Reste à facturer', eurC(r.resteAFacturer)], ['Reste à encaisser (facturé − encaissé)', eurC(r.resteAEncaisser)]].map(([l, v]) =>
         <div key={l} className="rounded-xl bg-gray-50 px-3 py-2"><p className="text-[11px] font-bold uppercase tracking-wider text-gray-500">{l}</p><p className="tabular font-semibold">{v}</p></div>)}</div>
       {b.libre > 0 && <p className="mt-2 rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900">{eurC(b.libre)} reçu(s) avant facture. Ce montant sera rattaché automatiquement à la prochaine facture émise pour cette commande (un acompte encaissé appelle une facture d'acompte).</p>}
       {form && <div className="mt-3 grid gap-2 rounded-xl bg-gray-50 p-3 sm:grid-cols-4">
         <label className="text-sm"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Montant (€)</span><input inputMode="decimal" value={montant} onChange={e => setMontant(e.target.value)} className={inp + ' w-full text-right'} /></label>
         <label className="text-sm"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Date de réception</span><input type="date" value={date} onChange={e => setDate(e.target.value)} className={inp + ' w-full'} /></label>
-        <label className="text-sm"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Mode</span><select value={mode} onChange={e => setMode(e.target.value)} className={inp + ' w-full'}>{MODES_PAIEMENT.map(m => <option key={m}>{m}</option>)}</select></label>
-        <label className="text-sm"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Note</span><input value={note} onChange={e => setNote(e.target.value)} placeholder="Réf. du virement…" className={inp + ' w-full'} /></label>
+        <ChampsNatureReference nature={nature} setNature={setNature} reference={reference} setReference={setReference} cls={inp} />
+        {form === 'paiement' && <label className="text-sm sm:col-span-4"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Échéance couverte</span><select aria-label="Échéance couverte" value={echeanceId} onChange={e => setEcheanceId(e.target.value)} className={inp + ' w-full'}><option value="">Automatique (dans l'ordre de l'échéancier)</option>{b.echeances.map(e => <option key={e.id} value={e.id}>{e.libelle} · {eurC(e.montant)}</option>)}</select></label>}
+        <label className="text-sm sm:col-span-4"><span className="block text-[11px] font-bold uppercase tracking-wider text-gray-500">Note</span><input value={note} onChange={e => setNote(e.target.value)} className={inp + ' w-full'} /></label>
         {err && <p className="text-sm text-red-700 sm:col-span-4">{err}</p>}
         <div className="flex gap-2 sm:col-span-4"><button onClick={valider} className="flex-1 rounded-xl bg-emerald-600 py-2 text-sm font-semibold text-white">{form === 'remboursement' ? 'Enregistrer le remboursement' : 'Enregistrer le règlement'}</button><button onClick={() => setForm('')} className="rounded-xl px-4 py-2 text-sm text-gray-600 hover:bg-gray-100">Annuler</button></div>
       </div>}
@@ -3163,8 +3502,8 @@ function EncaissementsCommande({ f, maj, c, toast }) {
         {b.prevu !== b.total && <span className="text-xs text-red-700">L'échéancier fait {eurC(b.prevu)} pour {eurC(b.total)} acceptés : écart de {eurC(Math.abs(b.total - b.prevu))}.</span>}</div>
       {b.reglements.length > 0 && <><p className="mt-4 text-sm font-semibold">Règlements reçus</p>
         <ul className="mt-1 divide-y divide-gray-100 text-sm">{b.reglements.map(p => { const fa = f.factures.find(x => x.id === p.factureId); return <li key={p.id} className="flex flex-wrap items-center gap-x-3 py-1.5"><span className="w-16 text-gray-500">{jourCourt(p.date)}</span>
-          <span className="min-w-0 flex-1">{p.mode}{p.note ? ' · ' + p.note : ''} · {fa ? <a href={'#/facture/' + fa.id} className="underline">facture {fa.numero}</a> : <span className="text-amber-800">{p.type === 'remboursement' ? 'remboursement du trop-perçu' : 'avant facture'}</span>}</span>
-          <span className={'tabular font-semibold ' + (p.type === 'remboursement' ? 'text-red-600' : 'text-emerald-700')}>{p.type === 'remboursement' ? '− ' : '+ '}{eurC(p.montant)}</span></li>; })}</ul></>}
+          <span className="min-w-0 flex-1">{libReglement(p)}{p.note ? ' · ' + p.note : ''} · {fa ? <a href={'#/facture/' + fa.id} className="underline">facture {fa.numero}</a> : <span className="text-amber-800">{p.type === 'remboursement' ? 'remboursement du trop-perçu' : 'avant facture'}</span>}</span>
+          <span className={'tabular font-semibold ' + (p.type === 'remboursement' ? 'text-red-600' : 'text-emerald-700')}>{p.type === 'remboursement' ? '− ' : '+ '}{eurC(p.montant)}</span>{p.type !== 'remboursement' && <select aria-label="Échéance du règlement" value={p.echeanceId || ''} onChange={ev => maj(x => { x.paiements = x.paiements.map(q => q.id === p.id ? { ...q, echeanceId: ev.target.value } : q); }, { action: 'règlement rattaché à une échéance', ref: eurC(p.montant) + ' → ' + (ev.target.value ? ((b.echeances.find(z => z.id === ev.target.value) || {}).libelle || '') : 'automatique'), dossierId: p.dossierId })} className="rounded border border-gray-200 px-1 py-0.5 text-xs"><option value="">Automatique</option>{b.echeances.map(z => <option key={z.id} value={z.id}>{z.libelle}</option>)}</select>}<ModifierReglement p={p} maj={maj} /></li>; })}</ul></>}
     </div>
   );
 }
@@ -3206,21 +3545,23 @@ function creerFacture(maj, cmd, mode) {
   const tva = num(st.tva);
   return maj(f => {
     const deCmd = f.factures.filter(x => x.commandeId === cmd.id && x.statut !== 'brouillon' && x.type === 'facture' && etatFacture(x, f).statut !== 'annulee');
+    // les montants de la commande (netP, netM) sont TTC ; les lignes de facture sont hors taxe, la TVA s'ajoute au total : on repasse en HT (franchise : rien ne change)
+    const enHT = (ttc) => tva ? Math.round(ttc / (1 + tva / 100)) : ttc, netHT = enHT(cmd.netP), netMHT = enHT(cmd.netM);
     let lignes = [], objet = '';
     if (mode === 'acompte') {
       const pct = cmd.acomptePct || 30;
       objet = `Acompte de ${pct} % · commande ${cmd.numero} (devis ${cmd.devisNumero})`;
-      lignes = [{ designation: `Acompte de ${pct} % sur la commande ${cmd.numero} : ${cmd.titre}`, qte: 1, pu: Math.round(cmd.netP * pct / 100) }];
+      lignes = [{ designation: `Acompte de ${pct} % sur la commande ${cmd.numero} : ${cmd.titre}`, qte: 1, pu: Math.round(netHT * pct / 100) }];
     } else if (mode === 'solde') {
       objet = `Réalisations · commande ${cmd.numero} (devis ${cmd.devisNumero})`;
       lignes = cmd.lignes.filter(x => x.type === 'ponctuel').map(x => ({ designation: x.nom, qte: x.qte, pu: x.pu }));
-      if (cmd.brutP - cmd.netP > 0) lignes.push({ designation: 'Remise commerciale', qte: 1, pu: -(cmd.brutP - cmd.netP) });
+      if (cmd.brutP - netHT > 0) lignes.push({ designation: 'Remise commerciale', qte: 1, pu: -(cmd.brutP - netHT) });
       deCmd.filter(x => x.nature === 'acompte').forEach(x => lignes.push({ designation: `Acompte déjà facturé (facture ${x.numero})`, qte: 1, pu: -x.totalHT }));
     } else if (mode === 'mensuel') {
       const mois = new Date().toLocaleDateString('fr-FR', { month: 'long', year: 'numeric' });
       objet = `Abonnement · ${mois} · commande ${cmd.numero}`;
       lignes = cmd.lignes.filter(x => x.type === 'mensuel').map(x => ({ designation: `${x.nom} (${mois})`, qte: x.qte, pu: x.pu }));
-      if (cmd.brutM - cmd.netM > 0) lignes.push({ designation: 'Remise commerciale', qte: 1, pu: -(cmd.brutM - cmd.netM) });
+      if (cmd.brutM - netMHT > 0) lignes.push({ designation: 'Remise commerciale', qte: 1, pu: -(cmd.brutM - netMHT) });
     } else { objet = `Commande ${cmd.numero}`; lignes = [{ designation: '', qte: 1, pu: 0 }]; }
     const fa = { id: nouvelId(), type: 'facture', nature: mode, numero: '', statut: 'brouillon', dossierId: cmd.dossierId, commandeId: cmd.id, objet, lignes, tva,
       dateEmission: '', dateEcheance: '', creeLe: new Date().toISOString(), journal: [{ date: new Date().toISOString(), texte: 'Brouillon créé' }] };
@@ -3229,7 +3570,11 @@ function creerFacture(maj, cmd, mode) {
     return fa.id;
   }, { action: 'brouillon de facture', ref: cmd.numero, dossierId: cmd.dossierId });
 }
-const totauxFacture = (fa) => { const ht = totalLignes(fa.lignes); const t = Math.round(ht * num(fa.tva) / 100); return { totalHT: ht, totalTVA: t, totalTTC: ht + t }; };
+const siretClient = (st) => String((st.client || {}).siret || (((st.collecte || {}).rubriques || {}).entreprise || {}).siret || '').trim();
+// un avoir qui solde exactement le reste d'une facture peut imposer son TTC : l'écart d'arrondi (au plus quelques centimes) est porté par la TVA
+const totauxFacture = (fa) => { const ht = totalLignes(fa.lignes);
+  if (fa.imposeTTC != null && fa.imposeHT === ht) return { totalHT: ht, totalTVA: fa.imposeTTC - ht, totalTTC: fa.imposeTTC };
+  const t = Math.round(ht * num(fa.tva) / 100); return { totalHT: ht, totalTVA: t, totalTTC: ht + t }; };
 
 // ---------- écrans ----------
 function PageCommandes() {
@@ -3278,8 +3623,8 @@ function PageCommande({ id }) {
         <a href={'#/c/' + c.dossierId} className="text-sm font-medium text-gray-500 hover:text-ink">← {nomDossier(c.dossierId)}</a>
         <div className="rounded-3xl bg-white p-5 ring-1 ring-black/5">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div><h1 className="font-display text-2xl font-bold">Commande {c.numero}</h1><p className="text-sm text-gray-500">{c.titre} · devis {c.devisNumero}{c.accepteLe ? ' accepté le ' + jourCourt(c.accepteLe) : ''} · créée le {jourCourt(c.creeLe)}</p></div>
-            <select value={c.statut} onChange={e => set({ statut: e.target.value, ...(e.target.value === 'livree' && !c.livreeLe ? { livreeLe: isoJour() } : {}) }, { action: 'statut commande : ' + e.target.value, ref: c.numero, dossierId: c.dossierId })}
+            <div><h1 className="font-display text-2xl font-bold">Commande {c.numero}</h1><p className="text-sm text-gray-500">{c.titre} · devis {c.devisNumero}{c.avenantDe ? ' (avenant au devis ' + c.avenantDe + ')' : ''}{c.accepteLe ? ' accepté le ' + jourCourt(c.accepteLe) : ''} · créée le {jourCourt(c.creeLe)}</p></div>
+            <select aria-label="Statut de la commande" value={c.statut} onChange={e => set({ statut: e.target.value, ...(e.target.value === 'livree' && !c.livreeLe ? { livreeLe: isoJour() } : ['en_cours', 'validation'].includes(e.target.value) && c.livreeLe ? { livreeLe: '' } : {}) }, { action: 'statut commande : ' + e.target.value + (['en_cours', 'validation'].includes(e.target.value) && c.livreeLe ? ' (livraison du ' + c.livreeLe + ' retirée)' : ''), ref: c.numero, dossierId: c.dossierId })}
               className="rounded-lg border border-gray-200 px-3 py-2 text-sm font-semibold">{Object.entries(STATUTS_COMMANDE).map(([k, [l]]) => <option key={k} value={k}>{l}</option>)}</select>
           </div>
           <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -3309,12 +3654,12 @@ function PageCommande({ id }) {
             <p className="font-semibold">Tâches <span className="font-normal text-gray-500">{fait}/{c.taches.length}</span></p>
             <ul className="mt-2 space-y-1.5">{c.taches.map(t => (
               <li key={t.id} className="flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={t.fait} onChange={() => set(y => ({ taches: y.taches.map(z => z.id === t.id ? { ...z, fait: !z.fait } : z) }))} className="h-5 w-5 accent-emerald-600" />
+                <input type="checkbox" aria-label={'Tâche faite : ' + t.texte} checked={t.fait} onChange={() => set(y => ({ taches: y.taches.map(z => z.id === t.id ? { ...z, fait: !z.fait } : z) }))} className="h-5 w-5 accent-emerald-600" />
                 <span className={'flex-1 ' + (t.fait ? 'text-gray-400 line-through' : '')}>{t.texte}</span>
-                <input type="date" value={t.echeance || ''} onChange={e => set(y => ({ taches: y.taches.map(z => z.id === t.id ? { ...z, echeance: e.target.value } : z) }))} className="w-32 rounded border border-gray-200 px-1 py-0.5 text-xs" />
+                <input aria-label="Échéance de la tâche" type="date" value={t.echeance || ''} onChange={e => set(y => ({ taches: y.taches.map(z => z.id === t.id ? { ...z, echeance: e.target.value } : z) }))} className="w-32 rounded border border-gray-200 px-1 py-0.5 text-xs" />
                 <button onClick={() => set(y => ({ taches: y.taches.filter(z => z.id !== t.id) }))} className="text-xs text-gray-300 hover:text-red-600" aria-label="Retirer">✕</button>
               </li>))}</ul>
-            <div className="mt-2 flex gap-2"><input value={tache} onChange={e => setTache(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && tache.trim()) { set(y => ({ taches: [...y.taches, { id: nouvelId(), texte: tache.trim(), fait: false, echeance: '' }] })); setTache(''); } }} placeholder="Nouvelle tâche…" className="flex-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm" />
+            <div className="mt-2 flex gap-2"><input aria-label="Nouvelle tâche" value={tache} onChange={e => setTache(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && tache.trim()) { set(y => ({ taches: [...y.taches, { id: nouvelId(), texte: tache.trim(), fait: false, echeance: '' }] })); setTache(''); } }} placeholder="Nouvelle tâche…" className="flex-1 rounded-lg border border-gray-200 px-3 py-1.5 text-sm" />
               <button onClick={() => { if (!tache.trim()) return; set(y => ({ taches: [...y.taches, { id: nouvelId(), texte: tache.trim(), fait: false, echeance: '' }] })); setTache(''); }} className="rounded-lg bg-gray-100 px-3 text-sm font-semibold">+</button></div>
           </div>
           {c.site && <div className="rounded-2xl bg-white p-4 ring-1 ring-black/5"><p className="font-semibold">Site internet</p><div className="mt-2 grid gap-2 sm:grid-cols-2">
@@ -3339,14 +3684,14 @@ function FormPaiement({ f, maj, dossierId, factureId, onFini, type = 'paiement' 
   const [fid, setFid] = useState(factureId || (ouvertes[0] || {}).id || '');
   const fa = f.factures.find(x => x.id === fid), et = fa && etatFacture(fa, f);
   const [montant, setMontant] = useState(et ? ((type === 'remboursement' ? et.trop : et.reste) / 100).toFixed(2) : '');
-  const [date, setDate] = useState(isoJour()), [mode, setMode] = useState('Virement'), [note, setNote] = useState('');
+  const [date, setDate] = useState(isoJour()), [nature, setNature] = useState('virement'), [reference, setReference] = useState(''), [note, setNote] = useState('');
   const valider = () => {
     const m = cts(montant);
     if (!fa) return alert('Choisissez une facture émise.');
     if (m <= 0) return alert('Le montant doit être positif.');
     const max = type === 'remboursement' ? et.trop : et.reste;
     if (m > max && !confirm(`Le montant dépasse ${type === 'remboursement' ? 'le trop-perçu' : 'le reste dû'} (${eurC(max)}). Enregistrer quand même ?`)) return;
-    maj(x => { x.paiements = [...x.paiements, { id: nouvelId(), type, dossierId: fa.dossierId, factureId: fa.id, date, montant: m, mode, note, creeLe: new Date().toISOString() }]; },
+    maj(x => { x.paiements = [...x.paiements, { id: nouvelId(), type, dossierId: fa.dossierId, factureId: fa.id, date, montant: m, mode: libNature({ nature }), nature, reference: reference.trim().slice(0, 80), note, creeLe: new Date().toISOString() }]; },
       { action: type === 'remboursement' ? 'remboursement' : 'paiement reçu', ref: fa.numero + ' · ' + eurC(m), dossierId: fa.dossierId });
     onFini && onFini();
   };
@@ -3359,8 +3704,8 @@ function FormPaiement({ f, maj, dossierId, factureId, onFini, type = 'paiement' 
         </select></label>
       <label className="text-sm"><span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Montant (€)</span><input type="number" step="0.01" min="0" value={montant} onChange={e => setMontant(e.target.value)} className="mt-0.5 w-full rounded-lg border border-gray-200 px-3 py-2 text-right" /></label>
       <label className="text-sm"><span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Date</span><input type="date" value={date} onChange={e => setDate(e.target.value)} className="mt-0.5 w-full rounded-lg border border-gray-200 px-3 py-2" /></label>
-      <label className="text-sm"><span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Mode</span><select value={mode} onChange={e => setMode(e.target.value)} className="mt-0.5 w-full rounded-lg border border-gray-200 px-3 py-2">{MODES_PAIEMENT.map(m => <option key={m}>{m}</option>)}</select></label>
-      <label className="text-sm"><span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Note</span><input value={note} onChange={e => setNote(e.target.value)} placeholder="Réf. virement…" className="mt-0.5 w-full rounded-lg border border-gray-200 px-3 py-2" /></label>
+      <ChampsNatureReference nature={nature} setNature={setNature} reference={reference} setReference={setReference} cls="mt-0.5 rounded-lg border border-gray-200 px-3 py-2" />
+      <label className="text-sm sm:col-span-2"><span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Note</span><input value={note} onChange={e => setNote(e.target.value)} className="mt-0.5 w-full rounded-lg border border-gray-200 px-3 py-2" /></label>
       <button onClick={valider} className="rounded-xl bg-emerald-600 py-2.5 text-sm font-semibold text-white sm:col-span-2">{type === 'remboursement' ? 'Enregistrer le remboursement' : 'Enregistrer le paiement'}</button>
     </div>
   );
@@ -3377,15 +3722,20 @@ function PageFactures() {
   const reste = emises.filter(({ x }) => x.type === 'facture').reduce((a, { e }) => a + e.reste, 0);
   const retard = emises.filter(({ e }) => e.statut === 'retard');
   const soldes = soldesClients(f);
+  const restesParClient = Object.fromEntries([...new Set([...Object.keys(soldes), ...f.commandes.map(c => c.dossierId)])].map(did => [did, restesClient(f, did)]));
+  const soldesTous = Object.fromEntries(Object.keys(restesParClient).map(did => [did, soldes[did] || { facture: 0, encaisse: 0, retard: 0, solde: 0 }]));
+  const totalAFacturer = Object.values(restesParClient).reduce((a, r) => a + r.resteAFacturer, 0), totalAEncaisser = Object.values(restesParClient).reduce((a, r) => a + r.resteAEncaisser, 0);
   const liste = etats.filter(({ e }) => filtre === 'tous' || e.statut === filtre || (filtre === 'apayer' && ['emise', 'envoyee', 'partielle', 'retard'].includes(e.statut)));
   return (
     <Shell page="factures">
       <div className="mx-auto max-w-5xl space-y-4 px-4 pb-28 pt-6 sm:px-6">
         <h1 className="font-display text-2xl font-bold sm:text-3xl">Factures et paiements</h1>
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 lg:grid-cols-3">
+          <Tuile titre="Reste à facturer" val={eurC(totalAFacturer)} sous="montants des commandes pas encore facturés" cls="bg-sky-50 text-sky-900" />
           <Tuile titre="Facturé" val={eurC(facture)} sous="factures émises − avoirs" />
           <Tuile titre="Encaissé" val={eurC(encaisse)} sous="paiements − remboursements" cls="bg-emerald-50 text-emerald-900" />
-          <Tuile titre="Reste à encaisser" val={eurC(reste)} sous="sur les factures émises" cls="bg-amber-50 text-amber-900" />
+          <Tuile titre="Factures impayées" val={eurC(reste)} sous="somme des restes à payer, facture par facture" cls="bg-amber-50 text-amber-900" />
+          <Tuile titre="Reste à encaisser (facturé − encaissé)" val={eurC(totalAEncaisser)} sous="par client : facturé moins encaissé, sans compensation entre clients" cls="bg-amber-50 text-amber-900" />
           <Tuile titre="En retard" val={retard.length} sous={eurC(retard.reduce((a, { e }) => a + e.reste, 0)) + ' échu(s)'} cls={retard.length ? 'bg-red-50 text-red-900' : 'bg-white'} />
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -3408,15 +3758,15 @@ function PageFactures() {
           {ajout && <div className="rounded-2xl bg-white p-4 ring-1 ring-black/5"><FormPaiement f={f} maj={maj} onFini={() => setAjout(false)} /></div>}
           {f.paiements.length ? <div className="divide-y divide-gray-100 overflow-hidden rounded-2xl bg-white ring-1 ring-black/5">{[...f.paiements].sort((a, b) => b.date.localeCompare(a.date)).map(p => {
             const fa = f.factures.find(x => x.id === p.factureId);
-            return <div key={p.id} className="flex flex-wrap items-center gap-x-4 px-4 py-3 text-sm"><span className="w-20 text-gray-500">{jourCourt(p.date)}</span><span className="min-w-0 flex-1 truncate">{nomDossier(p.dossierId)} · {fa ? fa.numero : p.commandeId ? 'reçu avant facture' : '—'} · {p.mode}{p.note ? ' · ' + p.note : ''}</span>
-              <span className={'tabular font-semibold ' + (p.type === 'remboursement' ? 'text-red-600' : 'text-emerald-700')}>{p.type === 'remboursement' ? '− ' : '+ '}{eurC(p.montant)}</span></div>; })}</div>
+            return <div key={p.id} className="flex flex-wrap items-center gap-x-4 px-4 py-3 text-sm"><span className="w-20 text-gray-500">{jourCourt(p.date)}</span><span className="min-w-0 flex-1 truncate">{nomDossier(p.dossierId)} · {fa ? fa.numero : p.commandeId ? 'reçu avant facture' : '—'} · {libReglement(p)}{p.note ? ' · ' + p.note : ''}</span>
+              <span className={'tabular font-semibold ' + (p.type === 'remboursement' ? 'text-red-600' : 'text-emerald-700')}>{p.type === 'remboursement' ? '− ' : '+ '}{eurC(p.montant)}</span><ModifierReglement p={p} maj={maj} /></div>; })}</div>
             : <p className="text-sm text-gray-500">Aucun paiement enregistré.</p>}
         </>}
-        {onglet === 'soldes' && (Object.keys(soldes).length ? <div className="divide-y divide-gray-100 overflow-hidden rounded-2xl bg-white ring-1 ring-black/5">
-          <div className="hidden grid-cols-5 gap-2 px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-gray-500 sm:grid"><span className="col-span-2">Client</span><span className="text-right">Facturé</span><span className="text-right">Encaissé</span><span className="text-right">Solde</span></div>
-          {Object.entries(soldes).sort((a, b) => b[1].solde - a[1].solde).map(([did, x]) => (
-            <a key={did} href={'#/c/' + did} className="grid grid-cols-2 gap-2 px-4 py-3 text-sm hover:bg-gray-50 sm:grid-cols-5"><span className="col-span-2 font-medium">{nomDossier(did)}{x.retard > 0 && <span className="ml-2 text-xs font-semibold text-red-600">⚠ {eurC(x.retard)} en retard</span>}</span>
-              <span className="tabular text-right">{eurC(x.facture)}</span><span className="tabular text-right text-emerald-700">{eurC(x.encaisse)}</span><span className={'tabular text-right font-semibold ' + (x.solde > 0 ? 'text-amber-700' : x.solde < 0 ? 'text-red-600' : '')}>{eurC(x.solde)}</span></a>))}
+        {onglet === 'soldes' && (Object.keys(soldesTous).length ? <div className="divide-y divide-gray-100 overflow-hidden rounded-2xl bg-white ring-1 ring-black/5">
+          <div className="hidden grid-cols-6 gap-2 px-4 py-2 text-[11px] font-bold uppercase tracking-wider text-gray-500 sm:grid"><span className="col-span-2">Client</span><span className="text-right">Facturé</span><span className="text-right">Encaissé</span><span className="text-right">Solde</span><span className="text-right">Reste à facturer</span></div>
+          {Object.entries(soldesTous).sort((a, b) => b[1].solde - a[1].solde).map(([did, x]) => (
+            <a key={did} href={'#/c/' + did} className="grid grid-cols-2 gap-2 px-4 py-3 text-sm hover:bg-gray-50 sm:grid-cols-6"><span className="col-span-2 font-medium">{nomDossier(did)}{x.retard > 0 && <span className="ml-2 text-xs font-semibold text-red-600">⚠ {eurC(x.retard)} en retard</span>}</span>
+              <span className="tabular text-right">{eurC(x.facture)}</span><span className="tabular text-right text-emerald-700">{eurC(x.encaisse)}</span><span className={'tabular text-right font-semibold ' + (x.solde > 0 ? 'text-amber-700' : x.solde < 0 ? 'text-red-600' : '')}>{eurC(x.solde)}</span><span className="tabular text-right text-sky-800">{eurC(restesParClient[did].resteAFacturer)}</span></a>))}
         </div> : <p className="text-sm text-gray-500">Aucune facture émise pour l'instant.</p>)}
         {onglet === 'journal' && <div className="rounded-2xl bg-white p-4 ring-1 ring-black/5"><p className="text-xs text-gray-500">Toutes les opérations financières, dans l'ordre. Rien n'y est effacé.</p>
           <ul className="mt-2 max-h-[60vh] space-y-1 overflow-y-auto text-[13px]">{[...(f.journal || [])].reverse().map((j, i) => <li key={i} className="flex gap-3"><span className="w-36 shrink-0 text-gray-400">{new Date(j.date).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' })}</span><span>{j.action} · {j.ref}{j.dossierId ? ' · ' + nomDossier(j.dossierId) : ''}</span></li>)}</ul></div>}
@@ -3442,20 +3792,34 @@ function PageFacture({ id }) {
     if (!fa.lignes.length || fa.totalTTC === 0 && fa.type === 'facture') return alert('La facture est vide.');
     if (fa.lignes.some(l => !String(l.designation || '').trim())) return alert('Chaque ligne doit avoir une désignation.');
     if (!vi.siret || !(lireJSON(IDX) || {}).vendeur?.adresse) { if (!confirm('Votre SIRET ou votre adresse manque dans « Vos coordonnées » : ce sont des mentions obligatoires. Émettre quand même ?')) return; }
-    if (!confirm(`Émettre la ${fa.type === 'avoir' ? 'note d\'avoir' : 'facture'} ?\n\nElle reçoit un numéro définitif et ne pourra plus être modifiée (seulement corrigée par un avoir).`)) return;
+    const fisc = (lireJSON(IDX) || {}).fiscal; const fiscalOk = fisc && fisc.confirmeLe && fisc.statut !== 'a_confirmer';
+    const tvaEnFranchise = fiscalOk && fisc.statut === 'franchise' && fa.type !== 'avoir' && num(fa.tva) > 0;
+    if (!confirm((fiscalOk ? '' : 'Votre statut fiscal n\'est pas confirmé dans Réglages : la mention de TVA de cette pièce est celle du dossier.\n\n') + (tvaEnFranchise ? `ATTENTION : vous êtes en franchise de TVA, mais cette pièce porte une TVA de ${fa.tva} %. Corrigez le dossier avant d'émettre.\n\n` : '') + `Émettre la ${fa.type === 'avoir' ? 'note d\'avoir' : 'facture'} ?\n\nElle reçoit un numéro définitif et ne pourra plus être modifiée (seulement corrigée par un avoir).`)) return;
+    // contrôles refaits sur les données enregistrées au moment d'écrire (la page peut afficher un état dépassé)
+    const frais = lireFinance(), cible = frais.factures.find(y => y.id === id);
+    if (!cible || cible.statut !== 'brouillon') { maj(() => {}); return alert('Cette pièce n\'est plus un brouillon : rien n\'a été modifié.'); }
+    if (!(cible.totalTTC > 0)) return alert('Le total d\'une facture ou d\'un avoir doit être positif. La pièce reste en brouillon.');
+    if (cible.type === 'avoir') {
+      const org = frais.factures.find(y => y.id === cible.factureOrigine), possible = org ? etatFacture(org, frais).du : 0;
+      if (cible.totalTTC > possible) return alert(`Cet avoir (${eurC(cible.totalTTC)}) dépasse ce qui reste annulable sur la facture (${eurC(Math.max(0, possible))}). Il reste en brouillon.`);
+    }
     maj(x => { x.factures = x.factures.map(y => y.id !== id ? y : { ...y, statut: 'emise', numero: prochainNumero(x, y.type === 'avoir' ? 'avoir' : 'facture'), dateEmission: isoJour(),
       dateEcheance: y.dateEcheance || (y.type === 'avoir' ? '' : (() => { const d = new Date(); d.setDate(d.getDate() + 30); return isoJour(d); })()), emiseLe: new Date().toISOString(),
-      vendeur: (lireJSON(IDX) || {}).vendeur || st.vendeur, client: cl, journal: [...(y.journal || []), { date: new Date().toISOString(), texte: 'Émise' }] }); if (fa.type === 'facture' && fa.nature !== 'mensuel' && fa.commandeId) imputerEncaissements(x, fa.commandeId); }, { action: fa.type === 'avoir' ? 'avoir émis' : 'facture émise', ref: fa.objet, dossierId: fa.dossierId });
+      vendeur: (lireJSON(IDX) || {}).vendeur || st.vendeur, client: { ...cl, ...(siretClient(st) ? { siret: siretClient(st) } : {}) }, journal: [...(y.journal || []), { date: new Date().toISOString(), texte: 'Émise' }] }); if (fa.type === 'facture' && fa.nature !== 'mensuel' && fa.commandeId) imputerEncaissements(x, fa.commandeId); }, { action: fa.type === 'avoir' ? 'avoir émis' : 'facture émise', ref: fa.objet, dossierId: fa.dossierId });
     toast('Émise. Elle est maintenant figée.');
   };
-  const supprimerBrouillon = () => { if (!confirm('Supprimer ce brouillon ?')) return; maj(x => { x.factures = x.factures.filter(y => y.id !== id); }, { action: 'brouillon supprimé', ref: fa.objet, dossierId: fa.dossierId }); location.hash = '#/factures'; };
+  const supprimerBrouillon = () => { if (!confirm('Supprimer ce brouillon ?')) return;
+    if ((lireFinance().factures.find(y => y.id === id) || {}).statut !== 'brouillon') { maj(() => {}); return alert('Cette pièce n\'est plus un brouillon : elle n\'a pas été supprimée.'); }
+    maj(x => { x.factures = x.factures.filter(y => y.id !== id); }, { action: 'brouillon supprimé', ref: fa.objet, dossierId: fa.dossierId }); location.hash = '#/factures'; };
   const avoir = () => {
     const max = e.du; const v = prompt(`Montant de l'avoir (€), au maximum ${eurC(max)} :`, (max / 100).toFixed(2)); if (v === null) return;
     const m = cts(v); if (m <= 0 || m > max) return alert('Montant invalide.');
     const motif = prompt('Motif de l\'avoir (erreur, geste commercial, annulation…) :', m === max ? 'Annulation de la facture' : 'Geste commercial'); if (motif === null) return;
     const aid = maj(x => { const a = { id: nouvelId(), type: 'avoir', numero: '', statut: 'brouillon', dossierId: fa.dossierId, commandeId: fa.commandeId, factureOrigine: fa.id, objet: `Avoir sur la facture ${fa.numero} : ${motif}`,
       lignes: [{ designation: `${motif} (facture ${fa.numero} du ${jourCourt(fa.dateEmission)})`, qte: 1, pu: Math.round(m / (1 + num(fa.tva) / 100)) }], tva: fa.tva, creeLe: new Date().toISOString(), journal: [{ date: new Date().toISOString(), texte: 'Brouillon d\'avoir créé' }] };
-      Object.assign(a, totauxFacture(a)); x.factures = [...x.factures, a]; return a.id; }, { action: 'brouillon d\'avoir', ref: fa.numero, dossierId: fa.dossierId });
+      Object.assign(a, totauxFacture(a));
+      if (a.totalTTC !== m && num(fa.tva) > 0) { const ht = a.totalHT; Object.assign(a, { imposeHT: ht, imposeTTC: m }, totauxFacture({ ...a, imposeHT: ht, imposeTTC: m })); }
+      x.factures = [...x.factures, a]; return a.id; }, { action: 'brouillon d\'avoir', ref: fa.numero, dossierId: fa.dossierId });
     location.hash = '#/facture/' + aid;
   };
   const origine = fa.factureOrigine && f.factures.find(x => x.id === fa.factureOrigine);
@@ -3486,7 +3850,7 @@ function PageFacture({ id }) {
           <div className="text-right"><p className="font-display text-3xl font-semibold">{fa.type === 'avoir' ? 'Avoir' : fa.nature === 'acompte' ? 'Facture d\'acompte' : 'Facture'}</p>
             <p className="tabular text-[13px] text-gray-600">N° {fa.numero || '(brouillon, non numérotée)'}<br />Date : {fa.dateEmission ? fmtDate(new Date(fa.dateEmission + 'T12:00')) : '—'}{fa.type === 'facture' && <><br />Échéance : {fa.dateEcheance ? fmtDate(new Date(fa.dateEcheance + 'T12:00')) : 'à 30 jours'}</>}{origine && <><br />Facture d'origine : {origine.numero}</>}</p></div>
         </header>
-        <div className="mt-5 rounded-xl bg-gray-50 px-4 py-3 text-[13px]"><p className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Client</p><p className="font-semibold">{cli.entreprise}</p><p className="text-gray-600">{[cli.responsable, cli.adresse].filter(Boolean).join(' · ')}</p></div>
+        <div className="mt-5 rounded-xl bg-gray-50 px-4 py-3 text-[13px]"><p className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Client</p><p className="font-semibold">{cli.entreprise}</p><p className="text-gray-600">{[cli.responsable, cli.adresse].filter(Boolean).join(' · ')}</p>{(fa.client ? fa.client.siret : siretClient(st)) && <p className="text-gray-600">SIRET {fa.client ? fa.client.siret : siretClient(st)}</p>}</div>
         <p className="mt-4 font-semibold">{fa.objet}</p>
         <table className="mt-2 w-full text-[13px]"><thead><tr className="border-b-2 border-ink text-left text-[11px] uppercase tracking-wide text-gray-600"><th className="py-2">Désignation</th><th className="w-14 py-2 text-right">Qté</th><th className="w-28 py-2 text-right">{FRANCHISE ? 'PU' : 'PU HT'}</th><th className="w-28 py-2 text-right">{FRANCHISE ? 'Total' : 'Total HT'}</th>{brouillon && <th className="no-print w-6" />}</tr></thead>
           <tbody className="tabular">{fa.lignes.map((l, i) => <tr key={i} className="border-b border-gray-100 align-top">
@@ -3502,13 +3866,15 @@ function PageFacture({ id }) {
           {FRANCHISE && <p className="text-right text-[11px] text-gray-500">{MENTION_TVA}</p>}
           {!brouillon && fa.type === 'facture' && e.paye > 0 && <><div className="flex justify-between text-emerald-700"><span>Déjà réglé</span><span className="tabular">− {eurC(e.paye)}</span></div><div className="flex justify-between font-semibold"><span>Reste dû</span><span className="tabular">{eurC(e.reste)}</span></div></>}
         </div>
+        {brouillon && fa.type === 'facture' && <label className="no-print mt-3 block text-sm">Date de réalisation de la prestation <input type="date" value={fa.dateRealisation || ''} onChange={ev => setF({ dateRealisation: ev.target.value })} className="ml-2 rounded border border-gray-200 px-2 py-1" /> <span className="text-xs text-gray-500">(facultatif)</span></label>}
+        {!brouillon && fa.dateRealisation && <p className="mt-3 text-[13px] text-gray-600">Prestation réalisée le {jourCourt(fa.dateRealisation)}</p>}
         {brouillon && fa.type === 'facture' && <label className="no-print mt-3 block text-sm">Échéance <input type="date" value={fa.dateEcheance || ''} onChange={ev => setF({ dateEcheance: ev.target.value })} className="ml-2 rounded border border-gray-200 px-2 py-1" /> <span className="text-xs text-gray-500">(vide = 30 jours après l'émission)</span></label>}
         {fa.type === 'facture' && <div className="mt-6 border-t border-gray-200 pt-3 text-[11.5px] text-gray-600">
           <p>Règlement à réception, au plus tard à la date d'échéance, par virement{vend.tel ? '' : ''}. Pas d'escompte pour paiement anticipé.</p>
           <p>En cas de retard de paiement : pénalités au taux de 3 fois le taux d'intérêt légal, et indemnité forfaitaire pour frais de recouvrement de 40 € (art. L441-10 du Code de commerce).</p>
           {FRANCHISE && <p>{MENTION_TVA}.</p>}
         </div>}
-        {paiements.length > 0 && <div className="no-print mt-5 text-sm"><p className="font-semibold">Règlements</p>{paiements.map(p => <p key={p.id} className="text-gray-600">{jourCourt(p.date)} · {p.mode} · {p.type === 'remboursement' ? '− ' : ''}{eurC(p.montant)}{p.note ? ' · ' + p.note : ''}</p>)}</div>}
+        {paiements.length > 0 && <div className="no-print mt-5 text-sm"><p className="font-semibold">Règlements</p>{paiements.map(p => <p key={p.id} className="flex flex-wrap items-center gap-x-2 text-gray-600"><span>{jourCourt(p.date)} · {libReglement(p)} · {p.type === 'remboursement' ? '− ' : ''}{eurC(p.montant)}{p.note ? ' · ' + p.note : ''}</span><ModifierReglement p={p} maj={maj} /></p>)}</div>}
         {(fa.journal || []).length > 0 && <div className="no-print mt-4 text-xs text-gray-400">Historique : {fa.journal.map(j => `${jourCourt(j.date)} ${j.texte}`).join(' · ')}</div>}
       </article>
       </div>
@@ -3547,7 +3913,8 @@ function facturerAbonnement(maj, a) {
     const mois = nFreq === 1 ? moisDe(deb) : `${moisDe(deb)} à ${moisDe(ajouterMois(deb, nFreq - 1))}`;
     const brut = a.services.reduce((s, x) => s + x.montant, 0);
     const lignes = a.services.map(x => ({ designation: `${x.nom} (${mois})`, qte: nFreq, pu: x.montant }));
-    if (brut - a.montantM > 0) lignes.push({ designation: 'Remise commerciale', qte: nFreq, pu: -(brut - a.montantM) });
+    const tv = num(st.tva), netMHT = tv ? Math.round(a.montantM / (1 + tv / 100)) : a.montantM; // montantM est TTC, les lignes sont HT
+    if (brut - netMHT > 0) lignes.push({ designation: 'Remise commerciale', qte: nFreq, pu: -(brut - netMHT) });
     const fa = { id: nouvelId(), type: 'facture', nature: 'mensuel', abonnementId: a.id, numero: '', statut: 'brouillon', dossierId: a.dossierId, commandeId: a.commandeId,
       objet: `Abonnement · ${mois}${cmd ? ' · commande ' + cmd.numero : ''}`, lignes, tva: num(st.tva), dateEmission: '', dateEcheance: '', creeLe: new Date().toISOString(), journal: [{ date: new Date().toISOString(), texte: 'Brouillon créé' }] };
     Object.assign(fa, totauxFacture(fa));
@@ -3598,6 +3965,11 @@ function caParPrestation(f, deb) {
   return { pres, packs };
 }
 
+// Suites de la livraison : ce qu'il reste à facturer (même condition que le bouton « Facturer le solde » ; un brouillon a déjà sa propre alerte) et l'abonnement qui attend son démarrage
+const commandeLivree = (c) => c.statut !== 'annulee' && (c.livreeLe ? c.livreeLe <= isoJour() : c.statut === 'livree'); // une date à venir n'est pas une livraison
+const soldeApresLivraison = (f, c) => commandeLivree(c) && c.netP > 0 && !f.factures.some(x => x.commandeId === c.id && (x.nature === 'solde' || x.statut === 'brouillon')) ? restesCommande(f, c).resteAFacturer : 0;
+const aboADemarrer = (f, a) => a.statut === 'attente' && f.commandes.some(c => c.id === a.commandeId && c.statut !== 'annulee' && (commandeLivree(c) || !!(c.site && c.site.miseEnLigne && c.site.miseEnLigne <= isoJour())));
+
 // Alertes calculées à partir des dates et des statuts (aucun message envoyé)
 function alertes() {
   const idx = lireJSON(IDX) || { dossiers: [] }, f = lireFinance(), auj = isoJour(), dans = (n) => plusJours(n), out = [];
@@ -3614,8 +3986,10 @@ function alertes() {
   f.factures.filter(x => x.statut === 'brouillon').forEach(x => out.push({ niv: 1, txt: `Facture en brouillon : ${nomDossier(x.dossierId)}`, sous: x.objet, h: '#/facture/' + x.id }));
   f.commandes.forEach(c => {
     if (['en_cours', 'validation'].includes(c.statut) && c.livraisonPrevue && c.livraisonPrevue < auj) out.push({ niv: 2, txt: `Commande en retard : ${c.numero}`, sous: `${nomDossier(c.dossierId)} · prévue le ${jourCourt(c.livraisonPrevue)}`, h: '#/commande/' + c.id });
+    const resteL = soldeApresLivraison(f, c); if (resteL > 0) out.push({ niv: 2, txt: `${f.factures.some(x => x.commandeId === c.id) ? 'Solde à facturer' : 'Commande à facturer'} : ${nomDossier(c.dossierId)}`, sous: `${eurC(resteL)} · ${c.numero} livrée${c.livreeLe ? ' le ' + jourCourt(c.livreeLe) : ''}`, h: '#/commande/' + c.id });
     if (c.site && c.site.renouvellement && c.site.renouvellement <= dans(30)) out.push({ niv: c.site.renouvellement < auj ? 3 : 1, txt: `Renouvellement du domaine ${c.site.domaine || ''}`, sous: `${nomDossier(c.dossierId)} · le ${jourCourt(c.site.renouvellement)}`, h: '#/commande/' + c.id });
   });
+  (f.abonnements || []).filter(a => aboADemarrer(f, a)).forEach(a => out.push({ niv: 2, txt: `Abonnement à démarrer : ${nomDossier(a.dossierId)}`, sous: `${eurC(a.montantM)}/mois · à démarrer à la mise en ligne`, h: '#/abonnements' }));
   (f.abonnements || []).filter(a => a.statut === 'actif').forEach(a => {
     if (a.prochaineEcheance && a.prochaineEcheance <= auj) out.push({ niv: 2, txt: `Mensualité à facturer : ${nomDossier(a.dossierId)}`, sous: `${eurC(a.montantM)} · échéance du ${jourCourt(a.prochaineEcheance)}`, h: '#/abonnements' });
     const r = renouvellementDe(a); if (r && r <= dans(30)) out.push({ niv: 1, txt: `Fin d'engagement : ${nomDossier(a.dossierId)}`, sous: `le ${jourCourt(r)} · proposer le renouvellement`, h: '#/abonnements' });
@@ -3798,12 +4172,12 @@ function PageDepenses() {
         <div className="rounded-2xl bg-white p-4 ring-1 ring-black/5">
           <p className="font-semibold">Nouvelle dépense</p>
           <div className="mt-2 grid gap-2 sm:grid-cols-6">
-            <input type="date" value={form.date} onChange={e => setForm({ ...form, date: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm" />
-            <select value={form.categorie} onChange={e => setForm({ ...form, categorie: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm">{CATEGORIES_DEPENSE.map(c => <option key={c}>{c}</option>)}</select>
+            <input aria-label="Date de la dépense" type="date" value={form.date} onChange={e => setForm({ ...form, date: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm" />
+            <select aria-label="Catégorie de la dépense" value={form.categorie} onChange={e => setForm({ ...form, categorie: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm">{CATEGORIES_DEPENSE.map(c => <option key={c}>{c}</option>)}</select>
             <input value={form.libelle} onChange={e => setForm({ ...form, libelle: e.target.value })} placeholder="Libellé (ex. abonnement Canva)" className="rounded-lg border border-gray-200 px-3 py-2 text-sm sm:col-span-2" />
-            <input type="number" step="0.01" min="0" value={form.montant} onChange={e => setForm({ ...form, montant: e.target.value })} placeholder="Montant €" className="rounded-lg border border-gray-200 px-3 py-2 text-right text-sm" />
-            <select value={form.dossierId} onChange={e => setForm({ ...form, dossierId: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm"><option value="">Activité générale</option>{idx.dossiers.map(d => <option key={d.id} value={d.id}>{d.entreprise}</option>)}</select>
-            <select value={form.prestation} onChange={e => setForm({ ...form, prestation: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm sm:col-span-2"><option value="">Prestation : aucune</option>{CATALOGUE.map(p => <option key={p.id} value={p.id}>{p.court || p.nom}</option>)}</select>
+            <input aria-label="Montant de la dépense" type="number" step="0.01" min="0" value={form.montant} onChange={e => setForm({ ...form, montant: e.target.value })} placeholder="Montant €" className="rounded-lg border border-gray-200 px-3 py-2 text-right text-sm" />
+            <select aria-label="Client concerné" value={form.dossierId} onChange={e => setForm({ ...form, dossierId: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm"><option value="">Activité générale</option>{idx.dossiers.map(d => <option key={d.id} value={d.id}>{d.entreprise}</option>)}</select>
+            <select aria-label="Prestation concernée" value={form.prestation} onChange={e => setForm({ ...form, prestation: e.target.value })} className="rounded-lg border border-gray-200 px-2 py-2 text-sm sm:col-span-2"><option value="">Prestation : aucune</option>{CATALOGUE.map(p => <option key={p.id} value={p.id}>{p.court || p.nom}</option>)}</select>
             <button onClick={ajouter} className="rounded-xl bg-ink py-2 text-sm font-semibold text-white sm:col-span-4">+ Ajouter la dépense</button>
           </div>
         </div>
@@ -3905,6 +4279,8 @@ const RUBRIQUES_COLLECTE = {
   site: { titre: 'Site internet', champs: [['domaine', 'Nom de domaine (existant ou souhaité)'], ['siteActuel', 'Site actuel (lien)'], ['hebergeur', 'Hébergeur actuel'], ['pages', 'Pages souhaitées', 'textarea'], ['couleurs', 'Couleurs, ambiance'], ['exemples', 'Sites que vous aimez (liens)', 'textarea']] },
   planning: { titre: 'Planning de production', champs: [['dispos', 'Vos disponibilités pour le tournage', 'textarea'], ['datesCles', 'Dates importantes (ouverture, fêtes, promotions)', 'textarea'], ['delai', 'Délai souhaité pour la mise en ligne']] },
 };
+// réponses rapides du client : distinctes d'un champ laissé vide (« je ne sais pas », « non concerné »)
+const ETATS_SPECIAUX = { inconnu: 'Je ne sais pas', non_concerne: 'Non concerné' };
 const MAP_CLIENT = { nomCommercial: 'entreprise', gerant: 'responsable', telephone: 'telephone', email: 'email', adresse: 'adresse' };
 const CATS_DOCS = [['logo', 'Logo'], ['boutique', 'Photos de la boutique'], ['produits', 'Photos des produits'], ['equipe', 'Photos de l\'équipe'], ['videos', 'Vidéos'], ['tarifs', 'Grilles tarifaires, menus'], ['documents', 'Autres documents']];
 const PLATEFORMES = ['Instagram', 'Facebook', 'TikTok', 'Fiche Google (Business Profile)', 'Nom de domaine', 'Hébergement', 'Autre'];
@@ -3995,7 +4371,7 @@ async function assurerJeton(id) {
   const conf = confPortail();
   const token = c.token || jetonSur();
   const vi = vendeurInfo((lireJSON(IDX) || {}).vendeur || st.vendeur || {});
-  const sl = load(st), prerempli = { rubriques: Object.fromEntries(Object.entries(RUBRIQUES_COLLECTE).map(([rub, d]) => [rub, Object.fromEntries(d.champs.map(([k]) => [k, String(lireChamp(sl, rub, k) || '')]).filter(([, x]) => x))])) };
+  const sl = load(st), prerempli = { speciales: Object.fromEntries(Object.entries(collecteDe(st).speciales || {}).filter(([, v]) => v && ETATS_SPECIAUX[v.etat]).map(([cle, v]) => [cle, v.etat])), rubriques: Object.fromEntries(Object.entries(RUBRIQUES_COLLECTE).map(([rub, d]) => [rub, Object.fromEntries(d.champs.map(([k]) => [k, String(lireChamp(sl, rub, k) || '')]).filter(([, x]) => x))])) };
   const r = await appelPortail(conf.url, { action: 'register', token, client: (st.client || {}).entreprise || 'Client', key: conf.cle, vendeur: { nom: vi.nom, tel: vi.tel }, prerempli });
   if (!r.ok) return { ok: false, erreur: r.erreur };
   if (!c.token) { st.collecte = { ...c, token, lienCree: new Date().toISOString() }; sauverDossier(id, st); }
@@ -4003,13 +4379,14 @@ async function assurerJeton(id) {
 }
 
 // ---------- modèle et fusion (rien n'est écrasé sans vérification) ----------
-const collecteDe = (st) => ({ rubriques: {}, produits: [], documents: [], acces: [], journal: [], origines: {}, aValider: [], nouveau: {}, ...(st.collecte || {}) });
-const lireChamp = (st, rub, k) => (rub === 'entreprise' && MAP_CLIENT[k] ? (st.client || {})[MAP_CLIENT[k]] : ((collecteDe(st).rubriques[rub] || {})[k])) || '';
+const collecteDe = (st) => ({ rubriques: {}, produits: [], documents: [], acces: [], journal: [], origines: {}, aValider: [], nouveau: {}, speciales: {}, ...(st.collecte || {}) });
+const champClient = (rub, k) => rub === 'entreprise' && Object.prototype.hasOwnProperty.call(MAP_CLIENT, k) ? MAP_CLIENT[k] : null;
+const lireChamp = (st, rub, k) => (champClient(rub, k) ? (st.client || {})[MAP_CLIENT[k]] : ((collecteDe(st).rubriques[rub] || {})[k])) || '';
 function ecrireChamp(st, rub, k, v) {
-  if (rub === 'entreprise' && MAP_CLIENT[k]) return { ...st, client: { ...st.client, [MAP_CLIENT[k]]: v } };
+  if (champClient(rub, k)) return { ...st, client: { ...st.client, [MAP_CLIENT[k]]: v } };
   const c = collecteDe(st); return { ...st, collecte: { ...c, rubriques: { ...c.rubriques, [rub]: { ...(c.rubriques[rub] || {}), [k]: v } } } };
 }
-const libelleChamp = (rub, k) => { const f = (RUBRIQUES_COLLECTE[rub] || { champs: [] }).champs.find(x => x[0] === k); if (f) return f[1]; const r = CHAMPS_RDV.find(x => x.rub === rub && x.k === k); return r ? r.l : k; };
+const libelleChamp = (rub, k) => { const f = (Object.prototype.hasOwnProperty.call(RUBRIQUES_COLLECTE, rub) ? RUBRIQUES_COLLECTE[rub] : { champs: [] }).champs.find(x => x[0] === k); if (f) return f[1]; const r = CHAMPS_RDV.find(x => x.rub === rub && x.k === k); return r ? r.l : k; };
 // journal : une saisie continue dans le CRM ne crée qu'une ligne
 function journaliser(c, e) {
   const j = [...(c.journal || [])], der = j[j.length - 1];
@@ -4020,27 +4397,48 @@ function journaliser(c, e) {
 // modification depuis le CRM (garde l'origine et l'historique)
 function modifierDepuisCrm(st, rub, k, v) {
   const avant = lireChamp(st, rub, k); let n = ecrireChamp(st, rub, k, v); const c = collecteDe(n), cle = rub + '.' + k;
-  return { ...n, collecte: { ...c, origines: { ...c.origines, [cle]: { origine: 'crm', date: new Date().toISOString(), valeur: v } }, journal: journaliser(c, { origine: 'crm', rubrique: rub, cle, champ: libelleChamp(rub, k), avant, apres: v }) } };
+  const speciales = { ...(c.speciales || {}) }; if (String(v || '').trim()) delete speciales[cle]; // une vraie valeur remplace « je ne sais pas / non concerné »
+  return { ...n, collecte: { ...c, speciales, origines: { ...c.origines, [cle]: { origine: 'crm', date: new Date().toISOString(), valeur: v } }, journal: journaliser(c, { origine: 'crm', rubrique: rub, cle, champ: libelleChamp(rub, k), avant, apres: v }) } };
 }
 function fusionnerCollecte(st0, reponses, fichiers) {
   let st = { ...st0, collecte: collecteDe(st0) };
   const nouv = [], marque = (rub) => { st.collecte.nouveau = { ...st.collecte.nouveau, [rub]: true }; };
   const log = (e) => { st.collecte.journal = journaliser(st.collecte, { origine: 'client', ...e }); };
   const enAttente = (x) => st.collecte.aValider.some(a => a.cle === x.cle && a.proposee === x.proposee);
-  [...reponses].sort((a, b) => a.date.localeCompare(b.date)).forEach(rep => {
+  [...(reponses || [])].filter(x => x && typeof x.date === 'string').sort((a, b) => a.date.localeCompare(b.date)).forEach(rep => {
     if (rep.date <= (st.collecte.dernierImport || '')) return;
-    const d = rep.data || {};
-    Object.entries(d.rubriques || {}).forEach(([rub, champs]) => Object.entries(champs || {}).forEach(([k, v]) => {
-      v = String(v || '').trim(); if (!v || !RUBRIQUES_COLLECTE[rub]) return;
+    const d = rep.data && typeof rep.data === 'object' ? rep.data : {};
+    Object.entries(d.rubriques && typeof d.rubriques === 'object' ? d.rubriques : {}).forEach(([rub, champs]) => Object.entries(champs && typeof champs === 'object' ? champs : {}).forEach(([k, v]) => {
+      v = String(v || '').trim(); if (!v || !Object.prototype.hasOwnProperty.call(RUBRIQUES_COLLECTE, rub)) return;
       const cur = String(lireChamp(st, rub, k) || '').trim(), cle = rub + '.' + k, orig = st.collecte.origines[cle];
       if (cur === v) return;
       if (!cur || (orig && orig.origine === 'client' && String(orig.valeur) === cur)) {
-        st = ecrireChamp(st, rub, k, v); st.collecte = { ...collecteDe(st), origines: { ...collecteDe(st).origines, [cle]: { origine: 'client', date: rep.date, valeur: v } } };
+        st = ecrireChamp(st, rub, k, v); st.collecte = { ...collecteDe(st), speciales: Object.fromEntries(Object.entries(collecteDe(st).speciales || {}).filter(([z]) => z !== cle)), origines: { ...collecteDe(st).origines, [cle]: { origine: 'client', date: rep.date, valeur: v } } };
         log({ rubrique: rub, cle, champ: libelleChamp(rub, k), avant: cur, apres: v }); nouv.push(cle); marque(rub);
       } else if (!enAttente({ cle, proposee: v })) { st.collecte.aValider = [...st.collecte.aValider, { type: 'champ', cle, rubrique: rub, champ: k, libelle: libelleChamp(rub, k), actuelle: cur, proposee: v, date: rep.date }]; nouv.push(cle); marque(rub); }
     }));
-    (d.produits || []).forEach(p => {
-      if (!String(p.nom || '').trim()) return;
+    if (d.speciales && typeof d.speciales === 'object' && !Array.isArray(d.speciales)) {
+      // seules sont admises les clés « rubrique.champ » (exactement deux segments) d'un champ connu, avec l'une des deux réponses prévues ; tout le reste est ignoré (une seule ligne de journal)
+      let ignorees = 0; const poss = (o, c) => Object.prototype.hasOwnProperty.call(o, c);
+      Object.entries(d.speciales).forEach(([cle, etat]) => {
+        const seg = cle.split('.'), def = seg.length === 2 && poss(RUBRIQUES_COLLECTE, seg[0]) ? RUBRIQUES_COLLECTE[seg[0]] : null;
+        if (!def || !def.champs.some(c => c[0] === seg[1])) { ignorees++; return; }
+        const [rub, k] = seg;
+        if (etat === null) { // le client est revenu sur sa réponse rapide : retirée seulement s'il l'avait donnée, et seulement quand la clé est explicitement envoyée à null
+          const v = (st.collecte.speciales || {})[cle];
+          if (v && v.origine === 'client') { st.collecte.speciales = Object.fromEntries(Object.entries(st.collecte.speciales).filter(([z]) => z !== cle));
+            log({ rubrique: rub, cle, champ: libelleChamp(rub, k), avant: ETATS_SPECIAUX[v.etat], apres: '(réponse rapide retirée par le client)' }); nouv.push(cle); marque(rub); }
+          return; }
+        if (typeof etat !== 'string' || !poss(ETATS_SPECIAUX, etat)) { ignorees++; return; }
+        const actuel = (st.collecte.speciales || {})[cle]; if (actuel && actuel.etat === etat) return;
+        if (String(lireChamp(st, rub, k) || '').trim()) { log({ rubrique: rub, cle, champ: libelleChamp(rub, k), avant: String(lireChamp(st, rub, k)), apres: '« ' + ETATS_SPECIAUX[etat] + ' » ignoré : une valeur est déjà renseignée' }); return; }
+        st.collecte.speciales = { ...(st.collecte.speciales || {}), [cle]: { etat, date: rep.date, origine: 'client' } };
+        log({ rubrique: rub, cle, champ: libelleChamp(rub, k), avant: '', apres: ETATS_SPECIAUX[etat] }); nouv.push(cle); marque(rub);
+      });
+      if (ignorees) log({ rubrique: 'portail', cle: 'speciales', champ: 'Réponses rapides', avant: '', apres: ignorees + ' réponse(s) ignorée(s) (clé ou valeur non prévue)' });
+    }
+    (Array.isArray(d.produits) ? d.produits : []).forEach(p => {
+      if (!p || !String(p.nom || '').trim()) return;
       const k = normCle(p.categorie) + '|' + normCle(p.nom), ex = st.collecte.produits.find(x => normCle(x.categorie) + '|' + normCle(x.nom) === k), prix = prixEnCts(p.prix);
       if (!ex) { st.collecte.produits = [...st.collecte.produits, { id: nouvelId(), categorie: p.categorie || '', nom: p.nom.trim(), description: p.description || '', prix, photo: imgSure(p.photo) || lienSur(p.photo), disponibilite: p.disponibilite || 'Disponible', saison: p.saison || 'permanent', vente: p.vente || 'boutique', source: 'portail', recuLe: rep.date }];
         log({ rubrique: 'catalogue', cle: 'produit.' + k, champ: 'Produit ajouté', avant: '', apres: p.nom + (prix !== null ? ' · ' + eurC(prix) : '') }); nouv.push(k); marque('catalogue'); }
@@ -4050,8 +4448,8 @@ function fusionnerCollecte(st0, reponses, fichiers) {
         nouv.push(k);
       }
     });
-    (d.acces || []).forEach(a => {
-      if (!a.plateforme) return;
+    (Array.isArray(d.acces) ? d.acces : []).forEach(a => {
+      if (!a || !a.plateforme) return;
       const k = normCle(a.plateforme) + '|' + normCle(a.lien), ex = st.collecte.acces.find(x => normCle(x.plateforme) + '|' + normCle(x.lien) === k);
       if (!ex) { st.collecte.acces = [...st.collecte.acces, { id: nouvelId(), plateforme: a.plateforme, lien: a.lien || '', emailAdmin: a.emailAdmin || '', proprietaire: a.proprietaire || 'Le client', etat: a.invitation ? 'invitation' : (a.lien ? 'demander' : 'creer'), verifieLe: '', source: 'portail' }];
         log({ rubrique: 'acces', cle: 'acces.' + k, champ: 'Compte ' + a.plateforme, avant: '', apres: a.lien || 'à créer' }); nouv.push(k); marque('acces'); }
@@ -4083,21 +4481,23 @@ async function synchroniserPortail(ids) {
   const nonSignes = new Set(tous.flatMap(({ st }) => Object.entries(st.envois || {}).filter(([n, e]) => e.docId && !(st.signes || {})[n]).map(([, e]) => e.docId)));
   if (attente.length) {
     const rs = await appelPortail(conf.url, { action: 'signatures', key: conf.cle, ids: attente.join(',') }, true);
-    if (rs.ok) for (const x of rs.signatures) { const snap = lire(x.contenu); if (!snap) continue;
+    if (rs.ok) for (const x of (rs.signatures || [])) { const snap = lire(x.contenu); if (!snap) continue;
       const r = enregistrerSignature(snap, { ...x.sig, ...(x.quandServeur ? { quandServeur: x.quandServeur } : {}), empreinte: await empreinteDe(x.contenu), payload: x.contenu }); if (r && r !== 'orphelin' && r !== 'verifier' && nonSignes.has(x.id)) signes++; }
   }
   const cibles = tous.map(x => ({ ...x, st: lireJSON(DK(x.id)) })).filter(x => x.st && x.st.collecte && x.st.collecte.token);
   if (!cibles.length) return { ok: true, n: signes, signes };
   const r = await appelPortail(conf.url, { action: 'pull', key: conf.cle, tokens: cibles.map(x => x.st.collecte.token).join(',') }, true);
   if (!r.ok) return r;
-  let total = 0;
+  let total = 0, erreurs = 0; const reps = Array.isArray(r.reponses) ? r.reponses : [], fics = Array.isArray(r.fichiers) ? r.fichiers : [];
   cibles.forEach(({ id, st }) => {
-    const t = st.collecte.token;
-    const { st: n, n: k } = fusionnerCollecte(st, r.reponses.filter(x => x.token === t), r.fichiers.filter(x => x.token === t));
-    if (k) { sauverDossier(id, n); total += k; }
+    try { // un dossier en erreur est signalé, les autres continuent
+      const t = st.collecte.token;
+      const { st: n, n: k } = fusionnerCollecte(st, reps.filter(x => x && x.token === t), fics.filter(x => x && x.token === t));
+      if (k) { sauverDossier(id, n); total += k; }
+    } catch { erreurs++; }
   });
-  const i2 = lireJSON(IDX); if (i2) { i2.portailSync = new Date().toISOString(); ecrireJSON(IDX, i2); }
-  return { ok: true, n: total + signes, signes };
+  try { const i2 = lireJSON(IDX); if (i2) { i2.portailSync = new Date().toISOString(); ecrireJSON(IDX, i2); } } catch {}
+  return { ok: true, n: total + signes, signes, erreurs };
 }
 
 // progression de la collecte et éléments manquants
@@ -4124,7 +4524,8 @@ function ChampsRubrique({ st, set, rub, extra }) {
     <div className="grid gap-3 sm:grid-cols-2">
       {def.champs.map(([k, l, type]) => { const o = c.origines[rub + '.' + k];
         return <label key={k} className={'block text-sm ' + (type === 'textarea' ? 'sm:col-span-2' : '')}>
-          <span className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-gray-500">{l}{o && o.origine === 'client' && <span className="rounded-full bg-violet-100 px-1.5 py-0.5 text-[10px] normal-case tracking-normal text-violet-800">reçu du client le {jourCourt(o.date)}</span>}</span>
+          <span className="flex items-center gap-2 text-[11px] font-bold uppercase tracking-wider text-gray-500">{l}{o && o.origine === 'client' && <span className="rounded-full bg-violet-100 px-1.5 py-0.5 text-[10px] normal-case tracking-normal text-violet-800">reçu du client le {jourCourt(o.date)}</span>}
+            {(c.speciales || {})[rub + '.' + k] && !lireChamp(st, rub, k) && <span data-special-crm={rub + '.' + k} className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] normal-case tracking-normal text-amber-900">Le client a répondu : {ETATS_SPECIAUX[c.speciales[rub + '.' + k].etat]} ({jourCourt(c.speciales[rub + '.' + k].date)})</span>}</span>
           {type === 'textarea' ? <textarea rows={3} value={lireChamp(st, rub, k)} onChange={e => set(p => modifierDepuisCrm(p, rub, k, e.target.value))} className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2" />
             : <input value={lireChamp(st, rub, k)} onChange={e => set(p => modifierDepuisCrm(p, rub, k, e.target.value))} className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2" />}
         </label>; })}
@@ -4376,6 +4777,8 @@ function PagePortail({ hash, confLue }) {
     const base = { rubriques: {}, produits: [], acces: [], fichiers: [], ...(b || {}) };
     const pre = ((conf && conf.pre) || {}).rubriques || {};
     Object.entries(pre).forEach(([rub, ch]) => { base.rubriques[rub] = { ...ch, ...Object.fromEntries(Object.entries(base.rubriques[rub] || {}).filter(([, x]) => String(x || '').trim())) }; });
+    // réponses rapides déjà données (préremplissage) : un nouvel appareil les retrouve ; le brouillon local, s'il existe, a priorité
+    base.speciales = { ...((conf && conf.pre && conf.pre.speciales) || {}), ...(base.speciales || {}) };
     return base;
   });
   const [etape, setEtape] = useState(0), [msg, setMsg] = useState(''), [envoi, setEnvoi] = useState(''), [fini, setFini] = useState(false);
@@ -4385,7 +4788,7 @@ function PagePortail({ hash, confLue }) {
   const setChamp = (rub, k, v) => setD(x => ({ ...x, rubriques: { ...x.rubriques, [rub]: { ...(x.rubriques[rub] || {}), [k]: v } } }));
   const enregistrer = async (termine) => {
     setEnvoi('Enregistrement…');
-    const r = await appelPortail(conf.u, { action: 'submit', token: conf.t, client: conf.n, data: { rubriques: d.rubriques, produits: d.produits, acces: d.acces, termine: !!termine } });
+    const r = await appelPortail(conf.u, { action: 'submit', token: conf.t, client: conf.n, data: { rubriques: d.rubriques, speciales: d.speciales || {}, produits: d.produits, acces: d.acces, termine: !!termine } });
     setEnvoi('');
     if (!r.ok) { toast('Envoi impossible : ' + r.erreur + '. Vos réponses restent enregistrées sur ce téléphone, réessayez.'); return false; }
     toast(termine ? 'Merci ! Tout est bien envoyé.' : 'Enregistré ✓'); return true;
@@ -4397,9 +4800,16 @@ function PagePortail({ hash, confLue }) {
     setEnvoi(''); toast('Fichier(s) envoyé(s) ✓');
   };
   const ETAPES_P = ['Votre entreprise', 'Produits et tarifs', 'Photos et vidéos', 'Site internet', 'Réseaux sociaux', 'Planning', 'Validation'];
-  const champ = (rub, [k, l, type]) => <label key={k} className="block"><span className="text-sm font-medium">{l}</span>
-    {type === 'textarea' ? <textarea rows={3} value={(d.rubriques[rub] || {})[k] || ''} onChange={e => setChamp(rub, k, e.target.value)} className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2.5 text-[15px]" />
-      : <input value={(d.rubriques[rub] || {})[k] || ''} onChange={e => setChamp(rub, k, e.target.value)} className="mt-1 w-full rounded-xl border border-gray-300 px-3 py-2.5 text-[15px]" />}</label>;
+  // réponses rapides : enregistrées comme telles, jamais confondues avec un champ vide
+  const choisirSpecial = (rub, k, etat) => setD(x => { const cle = rub + '.' + k, sp = { ...(x.speciales || {}) };
+    if (etat) { sp[cle] = etat; return { ...x, speciales: sp, rubriques: { ...x.rubriques, [rub]: { ...(x.rubriques[rub] || {}), [k]: '' } } }; }
+    sp[cle] = null; return { ...x, speciales: sp }; }); // « null » = retiré explicitement : seul cet envoi permet au CRM de retirer la réponse
+  const champ = (rub, [k, l, type]) => { const sp = (d.speciales || {})[rub + '.' + k], desactive = !!sp, cls = 'mt-1 w-full rounded-xl border border-gray-300 px-3 py-2.5 text-[15px] disabled:bg-gray-100 disabled:text-gray-400';
+    return <div key={k}><label className="block"><span className="text-sm font-medium">{l}</span>
+    {type === 'textarea' ? <textarea rows={3} disabled={desactive} value={(d.rubriques[rub] || {})[k] || ''} onChange={e => setChamp(rub, k, e.target.value)} className={cls} />
+      : <input disabled={desactive} value={(d.rubriques[rub] || {})[k] || ''} onChange={e => setChamp(rub, k, e.target.value)} className={cls} />}</label>
+    <div className="mt-1 flex flex-wrap gap-2">{Object.entries(ETATS_SPECIAUX).map(([e, lib]) => <button type="button" key={e} data-special={rub + '.' + k + ':' + e} aria-pressed={sp === e} onClick={() => choisirSpecial(rub, k, sp === e ? null : e)}
+      className={'rounded-full px-3 py-1 text-xs font-semibold ring-1 ' + (sp === e ? 'bg-violet-600 text-white ring-violet-600' : 'bg-white text-gray-600 ring-gray-300')}>{lib}</button>)}</div></div>; };
   const upload = (categorie, label, note) => <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border-2 border-dashed border-gray-300 px-4 py-3 hover:bg-gray-50">
     <span><span className="block font-medium">{label}</span><span className="text-xs text-gray-500">{d.fichiers.filter(f => f.categorie === categorie && (!note || true)).length} fichier(s) envoyé(s)</span></span><span className="rounded-lg bg-ink px-3 py-1.5 text-sm font-semibold text-white">Ajouter</span>
     <input type="file" multiple={!note} accept={categorie === 'tarifs' ? '.pdf,.xlsx,.xls,.csv,image/*' : categorie === 'videos' ? 'video/*' : categorie === 'documents' ? '*/*' : 'image/*'} className="hidden" onChange={e => { envoyerFichiers([...e.target.files], categorie, note); e.target.value = ''; }} /></label>;
@@ -4853,6 +5263,23 @@ function SignatureVendeur({ v, onChange }) {
   );
 }
 
+const STATUTS_FISCAUX = [['a_confirmer', 'À confirmer (rien n\'est supposé)'], ['franchise', 'Franchise en base de TVA (art. 293 B du CGI)'], ['assujetti', 'Assujetti à la TVA']];
+function ConfigFiscale({ idx, onChange }) {
+  const fi = idx.fiscal || { statut: 'a_confirmer', taux: '20' }, [taux, setTaux] = useState(String(fi.taux || '20'));
+  const confirme = !!fi.confirmeLe && fi.statut !== 'a_confirmer';
+  const choisir = (statut) => onChange({ ...fi, statut, taux, confirmeLe: statut === 'a_confirmer' ? '' : new Date().toISOString() });
+  return <div id="config-fiscale" className="rounded-2xl bg-white p-5 ring-1 ring-black/5">
+    <p className="font-semibold">Statut fiscal et TVA</p>
+    <p className="text-sm text-gray-500">Cette configuration ne s'applique qu'aux <strong>nouveaux dossiers</strong>. Les dossiers, devis et factures existants ne changent jamais.</p>
+    <div className="mt-3 grid gap-2 sm:grid-cols-2">
+      <label className="text-sm"><span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Statut</span>
+        <select aria-label="Statut fiscal" value={fi.statut} onChange={e => choisir(e.target.value)} className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2">{STATUTS_FISCAUX.map(([k, l]) => <option key={k} value={k}>{l}</option>)}</select></label>
+      <label className="text-sm"><span className="text-[11px] font-bold uppercase tracking-wider text-gray-500">Taux de TVA des nouveaux dossiers (%)</span>
+        <input aria-label="Taux de TVA par défaut" type="number" min="0" step="0.1" value={taux} disabled={fi.statut !== 'assujetti'} onChange={e => setTaux(e.target.value)} onBlur={() => onChange({ ...fi, taux })} className="mt-1 w-full rounded-lg border border-gray-200 px-3 py-2 disabled:bg-gray-50" /></label>
+    </div>
+    <p className={'mt-2 text-xs ' + (confirme ? 'text-emerald-700' : 'font-semibold text-amber-700')} data-etat={confirme ? 'confirme' : 'a-confirmer'}>{confirme ? `Confirmé le ${jourCourt(fi.confirmeLe)} par vous.` : 'Statut non confirmé : faites-le vérifier. Les mentions de TVA des factures sont celles de chaque dossier.'}</p>
+  </div>;
+}
 function PageReglages() {
   const [idx, setIdx] = useState(() => lireJSON(IDX) || {});
   const [p, setP] = useState(() => ({ url: '', cle: '', ...(idx.portail || {}) })), [test, setTest] = useState('');
@@ -4875,6 +5302,8 @@ function PageReglages() {
             <p className="text-xs text-gray-400">La clé reste sur cet appareil (incluse dans vos sauvegardes) et n'est jamais mise dans les liens envoyés aux clients.</p>
           </div>
         </div>
+        <ConfigFiscale idx={idx} onChange={(fiscal) => { const i = lireJSON(IDX); i.fiscal = fiscal; ecrireJSON(IDX, i); setIdx(i); }} />
+        <LibererMemoire />
         <div className="rounded-2xl bg-white p-5 ring-1 ring-black/5">
           <p className="font-semibold">Vos coordonnées (devis, factures, portail)</p>
           <SignatureVendeur v={v} onChange={(patch) => { const i = lireJSON(IDX); i.vendeur = { ...(i.vendeur || {}), ...patch }; ecrireJSON(IDX, i); setIdx(i); }} />
@@ -5360,7 +5789,7 @@ function App({ dossierId }) {
               const suivi = su && !deja ? { ...su, etape: rangEtape(su.etape) < rangEtape('proposition') ? 'proposition' : su.etape,
                 ...(su.etape !== 'signe' ? { prochaine: { date: plusJours(3), action: 'Relancer pour la signature du devis' } } : {}),
                 historique: [...(su.historique || []), { date: new Date().toISOString(), type: 'auto', texte: `Lien de signature du devis ${n} créé` }] } : su;
-              return { envois: { ...(p.envois || {}), [n]: { empreinte: e, date: new Date().toISOString(), ...(docId ? { docId } : (deja && deja.docId ? { docId: deja.docId } : {})) } }, ...(suivi ? { suivi } : {}) };
+              return { envois: { ...(p.envois || {}), [n]: { empreinte: e, date: new Date().toISOString(), ...(num(p.validite) > 0 ? { expire: isoJour(addDays(today(), num(p.validite))) } : {}), ...(docId ? { docId } : (deja && deja.docId ? { docId: deja.docId } : {})) } }, ...(suivi ? { suivi } : {}) };
             })} />
         : (setTimeout(() => setShowDevis(false)), null); })()}
       <Toast msg={msg} />
