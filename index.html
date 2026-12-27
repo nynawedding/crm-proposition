@@ -2240,6 +2240,9 @@ const ETAPES = [
   { id: 'perdu', label: 'Perdu', ton: 'neutre', i: 'moins', proba: 0 },
 ];
 const normEtape = (id) => (id === 'contacte' ? 'a_contacter' : ETAPES.some(e => e.id === id) ? id : 'a_contacter'); // ancienne étape « Contacté »
+// avenant ouvert : nouveau devis d'un client déjà signé, ni signé ni refusé ; il se relance comme une proposition
+const avenantOuvertDe = (st) => { const n = (st.suivi || {}).numero; return !!n && !!(st.avenants || {})[n] && !(st.signes || {})[n] && !(st.refus || {})[n]; };
+const aRelancer = (d) => { const e = normEtape(d.etape); return ['a_contacter', 'rdv', 'proposition', 'negociation'].includes(e) || (e === 'signe' && !!d.avenantOuvert); };
 const etapeDe = (id) => ETAPES.find(e => e.id === normEtape(id)) || ETAPES[0];
 const rangEtape = (id) => ETAPES.findIndex(e => e.id === normEtape(id));
 const lireJSON = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } };
@@ -2282,7 +2285,7 @@ const entreeDe = (id, st, prev = {}) => {
     signesListe, estime, proba: su.proba !== undefined && su.proba !== '' ? num(su.proba) : etapeDe(etape).proba,
     gagneLe: su.gagneLe || (signesListe[0] || {}).quand || '', perduLe: su.perduLe || '', rdv: su.rdv || null,
     ville: villeDe(cl.adresse), telephone: cl.telephone || '', etape,
-    prochaine: su.prochaine || { date: '', action: '' }, numero: su.numero || '', signe: Object.keys(st.signes || {}).length > 0,
+    prochaine: su.prochaine || { date: '', action: '' }, numero: su.numero || '', signe: Object.keys(st.signes || {}).length > 0, avenantOuvert: avenantOuvertDe(st),
     montantP: m.P, montantM: m.M, mois: m.mois, chiffre: rangEtape(su.etape || 'a_contacter') >= rangEtape('proposition') || !!((st.choisi || {}).formule || ((st.choisi || {}).packs || []).length || Object.keys(st.envois || {}).length), cree: prev.cree || new Date().toISOString(), maj: new Date().toISOString(), archive: !!prev.archive };
 };
 const majEntree = (id, st) => {
@@ -2499,7 +2502,7 @@ function BandeauDossier({ s, set, toast, numero }) {
     return { refus: reste, suivi: { ...(p.suivi || su), ...(r && r.perdu && (p.suivi || su).etape === 'perdu' ? { etape: 'proposition', perduLe: '' } : {}),
       historique: [...((p.suivi || su).historique || []), { date: new Date().toISOString(), type: 'auto', texte: `Devis ${numero} rouvert` }] } }; });
   const retard = prochaine.date && prochaine.date < isoJour();
-  const fini = normEtape(su.etape) === 'signe' || su.etape === 'perdu';
+  const fini = normEtape(su.etape) === 'signe' || su.etape === 'perdu', suivable = !fini || (normEtape(su.etape) === 'signe' && avenantOuvertDe(s));
   const avenant = () => {
     if (!confirm(`Le devis ${numero} est signé et reste tel quel.\n\nCréer un nouveau devis (nouveau numéro) pour proposer d'autres prestations à ce client ?`)) return;
     const idx = lireJSON(IDX); const n = numeroSuivant(idx); idx.compteur = (idx.compteur || 1) + 1; ecrireJSON(IDX, idx);
@@ -2518,12 +2521,12 @@ function BandeauDossier({ s, set, toast, numero }) {
         {ETAPES.map(e => { const on = e.id === normEtape(su.etape); return <button key={e.id} type="button" aria-pressed={on} className={on ? 'ici' : ''} onClick={() => changerEtape(e.id)}>{e.label}</button>; })}
       </div>
       {su.etape === 'perdu' && su.motif && <p className="doux petit">Motif : {su.motif}</p>}
-      {!fini && <div className="grille g2" style={{ gap: 12 }}>
+      {suivable && <div className="grille g2" style={{ gap: 12 }}>
         <label className="champ">{retard ? <span className="retard rang" style={{ gap: 6 }}><Ico n="alerte" c="p" />Prochaine action en retard</span> : 'Prochaine action'}<input value={prochaine.action} onChange={e => setProchaine({ action: e.target.value })} placeholder="Rappeler, envoyer le devis…" className="saisie" /></label>
         <div className="champ"><label htmlFor="prochaine-date">Date</label><div className="rang" style={{ gap: 6, flexWrap: 'wrap' }}><input id="prochaine-date" type="date" value={prochaine.date} onChange={e => setProchaine({ date: e.target.value })} className={'saisie courte' + (retard ? ' en-retard' : '')} />
           <button type="button" onClick={() => setProchaine({ date: plusJours(1) })} className="btn petit">Demain</button><button type="button" onClick={() => setProchaine({ date: plusJours(7) })} className="btn petit">+1 sem.</button></div></div>
       </div>}
-      {!fini && <div className="champ"><span className="rang" style={{ gap: 6 }}><Ico n="agenda" c="p" />Rendez-vous</span>
+      {suivable && <div className="champ"><span className="rang" style={{ gap: 6 }}><Ico n="agenda" c="p" />Rendez-vous</span>
         <div className="rang" style={{ flexWrap: 'wrap', gap: 8 }}>
           <input id="rdv-date" type="date" aria-label="Date du rendez-vous" value={(su.rdv || {}).date || ''} onChange={e => majRdv({ date: e.target.value })} className="saisie courte" />
           <input type="time" aria-label="Heure du rendez-vous" value={(su.rdv || {}).heure || ''} onChange={e => majRdv({ heure: e.target.value })} className="saisie courte" />
@@ -2617,7 +2620,7 @@ function Accueil() {
   const ds = idx.dossiers.map(d => ({ ...d, etape: normEtape(d.etape) }));
   const actifs = ds.filter(d => !d.archive);
   const enCours = actifs.filter(d => !['signe', 'perdu'].includes(d.etape));
-  const relances = enCours.filter(d => d.prochaine && d.prochaine.date && d.prochaine.date <= auj).sort((a, b) => a.prochaine.date.localeCompare(b.prochaine.date));
+  const relances = actifs.filter(aRelancer).filter(d => d.prochaine && d.prochaine.date && d.prochaine.date <= auj).sort((a, b) => a.prochaine.date.localeCompare(b.prochaine.date));
   const signes = actifs.filter(d => d.etape === 'signe');
   const projetsEnCours = projetsDe(ds, lireFinance()).filter(x => x.enCours).length, perdus = actifs.filter(d => d.etape === 'perdu');
   const liste = (filtre === 'archives' ? ds.filter(d => d.archive) : actifs.filter(d => filtre === 'tous' || d.etape === filtre || (filtre === 'clients' && d.etape === 'signe') || (filtre === 'prospects' && enCours.includes(d)) || (filtre === 'relances' && relances.includes(d))))
@@ -2850,7 +2853,7 @@ function indicateurs(ds, periode) {
     conversion: gagnes + perdus ? Math.round(gagnes / (gagnes + perdus) * 100) : null, gagnes, perdus,
     pondere: ouvertes.reduce((a, d) => a + (d.estime || 0) * (d.proba ?? 0) / 100, 0),
     moyen: signesP.length ? signesP.reduce((a, x) => a + valeurContrat(x), 0) / signesP.length : 0,
-    actions: actifs.filter(d => OUVERTES.includes(d.etape) && d.prochaine && d.prochaine.date).sort((a, b) => a.prochaine.date.localeCompare(b.prochaine.date)).slice(0, 8),
+    actions: actifs.filter(d => aRelancer(d) && d.prochaine && d.prochaine.date).sort((a, b) => a.prochaine.date.localeCompare(b.prochaine.date)).slice(0, 8),
     rdvs: actifs.filter(d => d.rdv && d.rdv.date && d.rdv.date >= auj).sort((a, b) => (a.rdv.date + a.rdv.heure).localeCompare(b.rdv.date + b.rdv.heure)).slice(0, 5),
   };
 }
@@ -4126,6 +4129,8 @@ function DetailAbonnement({ a, f, set }) {
 }
 
 // Factures : acompte, solde (en déduisant les acomptes), mensualité, ou libre. Créées en brouillon.
+// acompte prévu au devis : 0 = pas d'acompte ; 30 % seulement pour une ancienne commande où rien n'est noté
+const pctAcompte = (c) => (c.acomptePct === undefined || c.acomptePct === null || c.acomptePct === '' ? 30 : num(c.acomptePct));
 function creerFacture(maj, cmd, mode) {
   const st = load(lireJSON(DK(cmd.dossierId)));
   const tva = num(st.tva);
@@ -4135,7 +4140,7 @@ function creerFacture(maj, cmd, mode) {
     const enHT = (ttc) => tva ? Math.round(ttc / (1 + tva / 100)) : ttc, netHT = enHT(cmd.netP), netMHT = enHT(cmd.netM);
     let lignes = [], objet = '';
     if (mode === 'acompte') {
-      const pct = cmd.acomptePct || 30;
+      const pct = pctAcompte(cmd);
       objet = `Acompte de ${pct} % · commande ${cmd.numero} (devis ${cmd.devisNumero})`;
       lignes = [{ designation: `Acompte de ${pct} % sur la commande ${cmd.numero} : ${cmd.titre}`, qte: 1, pu: Math.round(netHT * pct / 100) }];
     } else if (mode === 'solde') {
@@ -4170,14 +4175,16 @@ function PageCommercial({ onglet: o0 = 'propositions' }) {
   const [onglet, setOnglet] = useState(o0), [filtre, setFiltre] = useState('encours'), [filtreC, setFiltreC] = useState('actives');
   useEffect(() => setOnglet(o0), [o0]);
   const idx = lireJSON(IDX) || { dossiers: [] };
-  const props = (idx.dossiers || []).filter(d => !d.archive).map(d => { const st = lireJSON(DK(d.id)); if (!st) return null;
+  const props = (idx.dossiers || []).filter(d => !d.archive).flatMap(d => { const st = lireJSON(DK(d.id)); if (!st) return [];
     const su = st.suivi || {}, n = su.numero || '', env = (st.envois || {})[n], sig = (st.signes || {})[n], etape = normEtape(d.etape), signes = d.signesListe || [];
     const chiffre = (d.chiffre ?? true) && (d.montantP > 0 || d.montantM > 0);
-    if (!env && !sig && !signes.length && !['proposition', 'negociation', 'signe'].includes(etape)) return null;
+    if (!env && !sig && !signes.length && !['proposition', 'negociation', 'signe'].includes(etape)) return [];
     const sansCmd = signes.filter(x => !f.commandes.some(c => c.dossierId === d.id && c.devisNumero === x.numero));
     const expire = env && env.expire && env.expire < isoJour() && !sig;
-    const etat = sig || (etape === 'signe' && signes.length) ? 'signe' : etape === 'perdu' ? 'perdu' : expire ? 'expire' : env ? 'envoye' : 'prepare';
-    return { d, n, env, sig, etat, sansCmd, chiffre, quand: sig ? (sig.quand || '') : env ? env.date : (d.maj || '') }; }).filter(Boolean);
+    const av = etape === 'signe' && avenantOuvertDe(st), der = av && signes[signes.length - 1];
+    const etat = sig || (etape === 'signe' && signes.length && !av) ? 'signe' : etape === 'perdu' ? 'perdu' : expire ? 'expire' : env ? 'envoye' : 'prepare';
+    const ligne = { d, n, env, sig, etat, avenant: av, sansCmd: der ? [] : sansCmd, chiffre, P: d.montantP, M: d.montantM, quand: sig ? (sig.quand || '') : env ? env.date : (d.maj || '') };
+    return der ? [ligne, { d, n: der.numero, sig: (st.signes || {})[der.numero], etat: 'signe', sansCmd, chiffre: der.P > 0 || der.M > 0, P: der.P, M: der.M, quand: der.quand || '' }] : [ligne]; });
   const ETATS_P = { prepare: ['À envoyer', 'neutre', 'crayon'], envoye: ['Envoyé', 'attente', 'horloge'], expire: ['Expiré', 'alerte', 'alerte'], signe: ['Signé', 'ok', 'okrond'], perdu: ['Perdu', 'neutre', 'moins'] };
   const garde = (x) => filtre === 'tous' || (filtre === 'encours' ? ['prepare', 'envoye', 'expire'].includes(x.etat) : x.etat === filtre);
   const compte = (k) => props.filter(x => k === 'tous' || (k === 'encours' ? ['prepare', 'envoye', 'expire'].includes(x.etat) : x.etat === k)).length;
@@ -4195,10 +4202,10 @@ function PageCommercial({ onglet: o0 = 'propositions' }) {
         </div>
         {onglet === 'propositions' && (liste.length ? <section className="carte"><table className="tableau souple" data-liste-propositions>
           <thead><tr><th>Entreprise</th><th>Devis</th><th className="d">Montant</th><th>État</th><th><span className="cache-l">Actions</span></th></tr></thead>
-          <tbody>{liste.map(x => { const e = ETATS_P[x.etat]; return <tr key={x.d.id} data-proposition={x.d.id}>
+          <tbody>{liste.map(x => { const e = ETATS_P[x.etat]; return <tr key={x.d.id + x.n} data-proposition={x.d.id}>
             <td><a href={'#/c/' + x.d.id + '?onglet=commercial'}><b>{x.d.entreprise}</b><small>{[x.d.secteur, x.d.ville].filter(Boolean).join(', ') || '—'}</small></a></td>
-            <td className="nb">{x.n || '—'}</td>
-            <td className="nb d">{x.chiffre ? [x.d.montantP > 0 && eur(x.d.montantP), x.d.montantM > 0 && eur(x.d.montantM) + '/mois'].filter(Boolean).join(' + ') : <span className="doux">à chiffrer</span>}</td>
+            <td className="nb">{x.n || '—'}{x.avenant && <small>avenant</small>}</td>
+            <td className="nb d">{x.chiffre ? [x.P > 0 && eur(x.P), x.M > 0 && eur(x.M) + '/mois'].filter(Boolean).join(' + ') : <span className="doux">à chiffrer</span>}</td>
             <td><Etat ton={e[1]} i={e[2]}>{e[0]}{x.etat === 'envoye' || x.etat === 'expire' ? ' le ' + jourCourt(x.env.date) : x.etat === 'signe' && x.sig && x.sig.quand ? ' le ' + jourCourt(x.sig.quand) : ''}</Etat></td>
             <td><div className="rang" style={{ gap: 6, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
               {x.sansCmd.map(y => <button key={y.numero} type="button" onClick={() => creer(x, y.numero)} className="btn petit plein" data-creer-commande={y.numero}><Ico n="plus" c="p" />Créer la commande</button>)}
@@ -4269,8 +4276,8 @@ function PageCommande({ id }) {
         <button type="button" onClick={() => nouvelle('libre')} className="btn">Facture libre</button>
         {c.netM > 0 && abo && <a href="#/abonnements" className="btn"><Ico n="cycle" c="m" />Voir l'abonnement</a>}
         {c.netM > 0 && !abo && <button type="button" onClick={() => { creerAbonnement(maj, c); location.hash = '#/abonnements'; }} className="btn"><Ico n="cycle" c="m" />Créer l'abonnement ({eurC(c.netM)}/mois)</button>}
-        {c.netP > 0 && !soldeFait && <button type="button" onClick={() => nouvelle('solde')} className={'btn' + (acompteFait ? ' plein bg-accent' : '')}>Facturer {acompteFait ? 'le solde' : 'la création'}</button>}
-        {c.netP > 0 && !acompteFait && !soldeFait && <button type="button" onClick={() => nouvelle('acompte')} className="btn plein bg-accent">Facturer l'acompte ({c.acomptePct || 30} %)</button>}
+        {c.netP > 0 && !soldeFait && <button type="button" onClick={() => nouvelle('solde')} className={'btn' + (acompteFait || !(pctAcompte(c) > 0) ? ' plein bg-accent' : '')}>Facturer {acompteFait ? 'le solde' : 'la création'}</button>}
+        {c.netP > 0 && !acompteFait && !soldeFait && pctAcompte(c) > 0 && <button type="button" onClick={() => nouvelle('acompte')} className="btn plein bg-accent">Facturer l'acompte ({pctAcompte(c)} %)</button>}
       </TetePage>
       <p className="rang petit" style={{ gap: 14, flexWrap: 'wrap', marginTop: -6, marginBottom: 14 }}><a href={'#/c/' + c.dossierId} className="lien" data-client-commande>Fiche client : {nomDossier(c.dossierId)}</a><a href={'#/projet/' + c.dossierId} className="lien">Projet</a></p>
       <div className="pile">
@@ -4670,9 +4677,9 @@ function alertes() {
   const idx = lireJSON(IDX) || { dossiers: [] }, f = lireFinance(), auj = isoJour(), dans = (n) => plusJours(n), out = [];
   idx.dossiers.filter(d => !d.archive).forEach(d => {
     const e = normEtape(d.etape);
-    if (['a_contacter', 'rdv', 'proposition', 'negociation'].includes(e) && d.prochaine && d.prochaine.date && d.prochaine.date < auj)
+    if (aRelancer(d) && d.prochaine && d.prochaine.date && d.prochaine.date < auj)
       out.push({ niv: 2, i: 'tel', b: 'Ouvrir', txt: `Relance en retard : ${d.entreprise}`, sous: d.prochaine.action, h: '#/c/' + d.id });
-    if (['proposition', 'negociation'].includes(e)) { const st = lireJSON(DK(d.id)); const env = st && (st.envois || {})[d.numero];
+    if (['proposition', 'negociation'].includes(e) || (e === 'signe' && d.avenantOuvert)) { const st = lireJSON(DK(d.id)); const env = st && (st.envois || {})[d.numero];
       if (env && !(st.signes || {})[d.numero] && env.date.slice(0, 10) <= plusJours(-7)) out.push({ niv: 1, i: 'horloge', b: 'Relancer', txt: `Devis sans réponse : ${d.entreprise}`, sous: `lien envoyé le ${jourCourt(env.date)}`, h: '#/c/' + d.id }); }
   });
   f.factures.filter(x => x.type === 'facture' && x.statut !== 'brouillon').forEach(x => { const e = etatFacture(x, f);
